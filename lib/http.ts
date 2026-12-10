@@ -1,0 +1,57 @@
+import { analyze, answer } from './analysis'
+import { BODY_LIMIT, FILE_LIMIT, QUESTION_LIMIT, ReportError } from './contracts'
+import { profileCSV } from './profile'
+import { cloudflare, type Choose } from './provider'
+
+async function readForm(req: Request) {
+  const type = req.headers.get('content-type') ?? ''
+  if (!type.toLowerCase().startsWith('multipart/form-data')) throw new ReportError('format', 'Отправьте CSV через форму загрузки.', 415)
+  const large = () => new ReportError('size', 'Размер запроса превышает лимит.', 413)
+  if (Number(req.headers.get('content-length')) > BODY_LIMIT) throw large()
+  const reader = req.body?.getReader()
+  if (!reader) throw new ReportError('empty', 'Выберите файл.')
+  const chunks: Buffer[] = []
+  let size = 0
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      size += value.byteLength
+      if (size > BODY_LIMIT) { await reader.cancel(); throw large() }
+      chunks.push(Buffer.from(value))
+    }
+  } finally { reader.releaseLock() }
+  try { return await new Response(new Uint8Array(Buffer.concat(chunks)), { headers: { 'content-type': type } }).formData() }
+  catch { throw new ReportError('form', 'Не удалось прочитать форму загрузки.') }
+}
+
+export async function handle(req: Request, action: 'analyze' | 'chat', choose: Choose = cloudflare) {
+  const id = crypto.randomUUID()
+  const start = performance.now()
+  let parseMs = 0
+  let size = 0
+  const headers = { 'Cache-Control': 'no-store', 'X-Request-ID': id }
+  let code = 'ok'
+  try {
+    const form = await readForm(req)
+    const source = form.get('file')
+    if (!source || typeof source === 'string' || !/\.csv$/i.test(source.name))
+      throw new ReportError('format', 'Выберите файл формата CSV.', 415)
+    size = source.size
+    if (size > FILE_LIMIT) throw new ReportError('size', 'Размер файла превышает 1 МБ.', 413)
+    const q = form.get('question')
+    if (action === 'chat' && (typeof q !== 'string' || !q.trim() || q.length > QUESTION_LIMIT))
+      throw new ReportError('question', 'Введите вопрос длиной до 500 символов.')
+    const before = performance.now()
+    const profile = profileCSV(new Uint8Array(await source.arrayBuffer()))
+    parseMs = Math.round(performance.now() - before)
+    const result = action === 'analyze' ? await analyze(profile, choose) : await answer(profile, String(q).trim(), choose)
+    return Response.json(result, { headers })
+  } catch (error) {
+    const e = error instanceof ReportError ? error : new ReportError('internal', 'Не удалось обработать запрос.', 500)
+    code = e.code
+    return Response.json({ code, message: e.message }, { status: e.status, headers })
+  } finally {
+    console.info(JSON.stringify({ id, action, code, size, parseMs, totalMs: Math.round(performance.now() - start) }))
+  }
+}
