@@ -8,6 +8,6 @@ export class ReportError extends Error {
 }
 export type Fact = { id: string; label: string; value: number; basis: string; column?: string }
 export type Series = { id: string; title: string; points: { label: string; value: number }[] }
-export type Profile = { rows: number; facts: Fact[]; series: Series[] }
+export type Profile = { headers: string[]; records: string[][]; rows: number; facts: Fact[]; series: Series[] }
 export type Dashboard = { title: string; narrative: string; facts: Fact[]; chart: Series | null; rows: number }
 export const format = (n: number) => n.toLocaleString('ru-RU', { maximumFractionDigits: 6 })

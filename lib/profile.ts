@@ -27,7 +27,10 @@ export function profileCSV(bytes: Uint8Array): Profile {
   try { text = new TextDecoder('utf-8', { fatal: true }).decode(bytes) }
   catch { throw new ReportError('encoding', 'Сохраните CSV в кодировке UTF-8.') }
   if (!text.trim() || text.includes('\u0000')) throw new ReportError('csv', 'Ожидается непустой текстовый CSV.')
-  const [headers, ...input] = records(text)
+  return profileTable(records(text))
+}
+
+export function profileTable([headers, ...input]: string[][]): Profile {
   const rows = input.filter(row => row.some(cell => cell.trim()))
   if (!rows.length) throw new ReportError('empty', 'В таблице есть только заголовки или пустые строки.')
   if (headers.length > 100 || headers.some(h => !h || h.length > 120) || new Set(headers).size !== headers.length)
@@ -54,5 +57,5 @@ export function profileCSV(bytes: Uint8Array): Profile {
     present.forEach((r, j) => groups.set(r[category], (groups.get(r[category]) ?? 0) + nums[j]))
     if (groups.size > 1) series.push({ id: 'bar-' + i, title: h + ' по группам «' + headers[category] + '»', points: Array.from(groups, ([label, value]) => ({label, value})) })
   }
-  return { rows: rows.length, facts, series }
+  return { rows: rows.length, facts, series, headers, records: rows }
 }

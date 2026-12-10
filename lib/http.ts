@@ -1,6 +1,8 @@
 import { analyze, answer } from './analysis'
 import { BODY_LIMIT, FILE_LIMIT, QUESTION_LIMIT, ReportError } from './contracts'
-import { profileCSV } from './profile'
+import { workbook } from './workbook'
+import { textReport } from './text'
+import { profileCSV, profileTable } from './profile'
 import { cloudflare, type Choose } from './provider'
 
 async function readForm(req: Request) {
@@ -35,7 +37,7 @@ export async function handle(req: Request, action: 'analyze' | 'chat', choose: C
   try {
     const form = await readForm(req)
     const source = form.get('file')
-    if (!source || typeof source === 'string' || !/\.csv$/i.test(source.name))
+    if (!source || typeof source === 'string' || !/\.(csv|xlsx|txt)$/i.test(source.name))
       throw new ReportError('format', 'Выберите файл формата CSV.', 415)
     size = source.size
     if (size > FILE_LIMIT) throw new ReportError('size', 'Размер файла превышает 1 МБ.', 413)
@@ -43,7 +45,17 @@ export async function handle(req: Request, action: 'analyze' | 'chat', choose: C
     if (action === 'chat' && (typeof q !== 'string' || !q.trim() || q.length > QUESTION_LIMIT))
       throw new ReportError('question', 'Введите вопрос длиной до 500 символов.')
     const before = performance.now()
-    const profile = profileCSV(new Uint8Array(await source.arrayBuffer()))
+    const bytes = Buffer.from(await source.arrayBuffer())
+    if (/\.txt$/i.test(source.name)) return Response.json(await textReport(bytes.toString('utf8'),action==='chat'?String(q):null,choose),{headers})
+    let profile
+    if (/\.xlsx$/i.test(source.name)) {
+      const book = await workbook(bytes)
+      const sheet = form.get('sheet')
+      if (!sheet && action === 'analyze') return Response.json({sheets:book.map(s=>s.sheet)},{headers})
+      const selected = book.find(s=>s.sheet===sheet)
+      if (!selected) throw new ReportError('sheet','Выберите лист книги.')
+      profile = profileTable(selected.data.map(row=>Array.from(row,v=>v instanceof Date?v.toISOString().slice(0,10):String(v??''))))
+    } else profile = profileCSV(bytes)
     parseMs = Math.round(performance.now() - before)
     const result = action === 'analyze' ? await analyze(profile, choose) : await answer(profile, String(q).trim(), choose)
     return Response.json(result, { headers })
@@ -55,3 +67,4 @@ export async function handle(req: Request, action: 'analyze' | 'chat', choose: C
     console.info(JSON.stringify({ id, action, code, size, parseMs, totalMs: Math.round(performance.now() - start) }))
   }
 }
+
