@@ -1,7 +1,16 @@
-import { it, expect } from 'vitest'
+import { it, expect, vi } from 'vitest'
 import { textReport } from '../lib/text'
 import { answer } from '../lib/analysis'
 import { profileTable } from '../lib/profile'
+import { handle } from '../lib/http'
+import { cloudflare } from '../lib/provider'
+import { FILE_LIMIT, BODY_LIMIT } from '../lib/contracts'
+
+function upload(data: Uint8Array | string, name = 'report.csv') {
+ const content: BlobPart=typeof data==='string'?data:data.buffer.slice(data.byteOffset,data.byteOffset+data.byteLength) as ArrayBuffer
+ const form=new FormData(); form.append('file',new Blob([content]),name)
+ return new Request('http://localhost/api/analyze',{method:'POST',body:form})
+}
 it('рассчитывает среднее по выбранной группе полного отчёта', async()=>{
  const p=profileTable([['Регион','Количество'],['Юг','2'],['Север','100'],['Юг','6']])
  const result=await answer(p,'Среднее на юге?',async()=>({op:'avg',column:'Количество',filter:{column:'Регион',value:'Юг'}}))
@@ -11,4 +20,55 @@ it('проверяет предложение полностью, сохраня
  const source='Продажи не выросли. Планируем рост.'
  await expect(textReport(source,null,async()=>({quotes:['Продажи выросли.']}))).rejects.toThrow()
  expect(await textReport(source,'Что планируется?',async()=>({quotes:['Планируем рост.']}))).toEqual({text:'Планируем рост.',basis:'Планируем рост.'})
+})
+
+it('возвращает понятную ошибку для CSV с невалидным UTF-8 и не вызывает AI',async()=>{
+ const choose=vi.fn()
+ const response=await handle(upload(new Uint8Array([0x66,0x6f,0x80,0x6f])), 'analyze', choose)
+ expect(response.status).toBe(400)
+ expect((await response.json()).code).toBe('encoding')
+ expect(choose).not.toHaveBeenCalled()
+})
+
+it('отклоняет повреждённый XLSX до вызова AI',async()=>{
+ const response=await handle(upload('не zip-книга','bad.xlsx'),'analyze',vi.fn())
+ expect(response.status).toBe(422)
+ expect((await response.json()).code).toBe('xlsx')
+})
+
+it('ограничивает размер всего multipart тела до разбора формы',async()=>{
+ const body='x'.repeat(BODY_LIMIT+1)
+ const req=new Request('http://localhost/api/analyze',{method:'POST',headers:{'content-type':'multipart/form-data; boundary=x','content-length':String(body.length)},body})
+ const choose=vi.fn()
+ const response=await handle(req,'analyze',choose)
+ expect(response.status).toBe(413)
+ expect((await response.json()).code).toBe('size')
+ expect(choose).not.toHaveBeenCalled()
+})
+
+it('превращает зависший облачный запрос в контролируемую ошибку доступности',async()=>{
+ vi.stubEnv('CLOUDFLARE_ACCOUNT_ID','test-account')
+ vi.stubEnv('CLOUDFLARE_API_TOKEN','test-token')
+ vi.stubGlobal('fetch',vi.fn(async()=>{throw new Error('simulated timeout')}))
+ try {
+  await expect(cloudflare('instructions',{facts:[]})).rejects.toMatchObject({code:'unavailable',status:503})
+ } finally { vi.unstubAllGlobals(); vi.unstubAllEnvs() }
+})
+
+it('не принимает неизвестный идентификатор факта от модели',async()=>{
+ const p=profileTable([['Регион','Количество'],['Север','1']])
+ await expect(answer(p,'Каков итог?',async()=>({factId:'sum-999'}))).rejects.toThrow('основание')
+})
+
+it('считает выборочную сумму только по точному фильтру, пропуская пустые значения',async()=>{
+ const p=profileTable([['Регион','Количество'],['Юг','2'],['Север','100'],['Юг',''],['Юг','6']])
+ const result=await answer(p,'Сколько на юге?',async()=>({op:'sum',column:'Количество',filter:{column:'Регион',value:'Юг'}}))
+ expect(result).toEqual({text:'Сумма — 8.',basis:'Количество · Регион = Юг · строк: 3'})
+})
+
+it('возвращает пустой ответ, когда точный фильтр не находит строк',async()=>{
+ const p=profileTable([['Регион','Количество'],['Юг','2'],['Север','3']])
+ const result=await answer(p,'На западе?',async()=>({op:'avg',column:'Количество',filter:{column:'Регион',value:'Запад'}}))
+ expect(result.text).toBe('В этом отчете нет такой информации')
+ expect(result.basis).toBeNull()
 })
