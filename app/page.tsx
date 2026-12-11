@@ -1,18 +1,27 @@
 'use client'
 
 import { useEffect, useRef, useState } from 'react'
-import { type Chart, type Dashboard, FILE_LIMIT, HISTORY_LIMIT, QUESTION_LIMIT, TEXT_LIMIT, format, formatRows } from '../lib/contracts'
+import { type Chart, type ChatReply, type Dashboard, FILE_LIMIT, HISTORY_LIMIT, QUESTION_LIMIT, TEXT_LIMIT, format, formatRows } from '../lib/contracts'
 import { demos } from '../lib/demos'
 import ReportChart from './report-chart'
 
 type Message = { question: string; text: string; basis: string | null }
 
-async function submit<T>(endpoint: string, file: File, signal: AbortSignal, question?: string, sheet?: string, history: string[] = []): Promise<T> {
+async function submit<T>(endpoint: string, file: File, signal: AbortSignal, options: {
+  question?: string
+  sheet?: string
+  history?: string[]
+  reportContext?: string
+  chatContext?: string
+} = {}): Promise<T> {
   const form = new FormData()
   form.append('file', file)
+  const { question, sheet, history, reportContext, chatContext } = options
   if (sheet) form.append('sheet', sheet)
   if (question) form.append('question', question)
-  if (history.length) form.append('history', JSON.stringify(history))
+  if (history?.length) form.append('history', JSON.stringify(history))
+  if (reportContext) form.append('reportContext', reportContext)
+  if (chatContext) form.append('chatContext', chatContext)
   const response = await fetch('/api/' + endpoint, { method:'POST', body:form, signal })
   if (response.status === 429) throw new Error('Слишком много запросов. Попробуйте через 10 минут.')
   const result = await response.json().catch(() => null)
@@ -25,6 +34,8 @@ export default function Page() {
   const heading = useRef<HTMLHeadingElement>(null)
   const questionInput = useRef<HTMLInputElement>(null)
   const active = useRef<AbortController | null>(null)
+  const chatContext = useRef<string | undefined>(undefined)
+  const pendingSheet = useRef<string | undefined>(undefined)
   const [ready, setReady] = useState(false)
   const [file, setFile] = useState<File | null>(null)
   const [sheet, setSheet] = useState('')
@@ -45,6 +56,8 @@ export default function Page() {
   function reset() {
     active.current?.abort()
     active.current = null
+    chatContext.current = undefined
+    pendingSheet.current = undefined
     setSheets([])
     setSheet('')
     setBusy('')
@@ -58,7 +71,10 @@ export default function Page() {
   async function load(source?: File, selected?: string, demoFile = 'logistics.csv') {
     const availableSheets = sheets
     reset()
-    if (selected) setSheets(availableSheets)
+    if (selected) {
+      setSheets(availableSheets)
+      pendingSheet.current = selected
+    }
     const job = new AbortController()
     active.current = job
     setBusy('Загружаем отчёт…')
@@ -72,7 +88,7 @@ export default function Page() {
       if (source.size > FILE_LIMIT) throw new Error('Размер файла превышает 1 МБ.')
       setFile(source)
       setBusy('Проверяем данные и готовим выводы…')
-      const data = await submit<Dashboard | {sheets:string[]}>('analyze', source, job.signal, undefined, selected)
+      const data = await submit<Dashboard | {sheets:string[]}>('analyze', source, job.signal, { sheet: selected })
       if (!job.signal.aborted) {
         if ('sheets' in data) {
           setTab('file')
@@ -97,9 +113,16 @@ export default function Page() {
     setBusy('Готовим ответ…')
     setError('')
     try {
-      const result = await submit<Omit<Message, 'question'>>('chat', file, job.signal, q, sheet, history.slice(-HISTORY_LIMIT).map(m => m.question))
+      const { chatContext: nextContext, text, basis } = await submit<ChatReply>('chat', file, job.signal, {
+        question: q,
+        sheet,
+        history: history.slice(-HISTORY_LIMIT).map(m => m.question),
+        reportContext: report?.reportContext,
+        chatContext: chatContext.current,
+      })
       if (!job.signal.aborted) {
-        setHistory(h => [...h.slice(-7), {question:q,...result}])
+        if (nextContext) chatContext.current = nextContext
+        setHistory(h => [...h.slice(-7), { question: q, text, basis }])
         setQuestion('')
       }
     } catch (e) {
@@ -205,7 +228,7 @@ export default function Page() {
       </>}
       <div role="status" aria-live="polite">{busy && <div className="loading-state"><span className="spinner" aria-hidden="true"/><p>{busy}</p><button className="text-button" onClick={() => {active.current?.abort();setBusy('')}}>Отменить</button></div>}</div>
       {busy && !report && <div className="skeletons" aria-hidden="true"><div/><div/><div/></div>}
-      {error && <div className="error-state" role="alert"><strong>Не удалось завершить действие</strong><p>{error}</p>{file && <button className="secondary" disabled={!!busy} onClick={() => report ? void ask() : void load(file, sheet || undefined)}>Повторить</button>}</div>}
+      {error && <div className="error-state" role="alert"><strong>Не удалось завершить действие</strong><p>{error}</p>{file && <button className="secondary" disabled={!!busy} onClick={() => report ? void ask() : void load(file, pendingSheet.current)}>Повторить</button>}</div>}
     </main>
     <footer className="shell footer"><span>Сводка · учебный проект</span><span>Проверяйте важные выводы по исходным данным</span></footer>
   </>

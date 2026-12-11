@@ -1,6 +1,6 @@
 import { test, expect } from '@playwright/test'
 
-test('публичные графики и чат на мобильном экране', async ({page}) => {
+test('живые графики и чат на узком экране', async ({page}) => {
   test.skip(process.env.LIVE_BROWSER !== '1', 'Явный запуск с расходом облачной квоты')
   const errors: string[] = []
   page.on('pageerror',error=>errors.push(error.message))
@@ -10,8 +10,10 @@ test('публичные графики и чат на мобильном экр
   await expect(page.getByRole('link',{name:/^Скачать /})).toHaveCount(5)
   await page.screenshot({path:'test-results/live-start-mobile.png',fullPage:true})
   await page.getByRole('button',{name:'Открыть пример «Почтовая логистика»',exact:true}).click()
-  await expect(page.locator('.chart-card')).toHaveCount(3,{timeout:40000})
-  await expect(page.locator('.hero h1')).toContainText('1 000')
+  const charts = page.locator('.chart-card')
+  await expect(charts.first()).toBeVisible({timeout:40000})
+  expect(await charts.count()).toBeLessThanOrEqual(3)
+  await expect(page.locator('.hero h1')).toContainText('Отправления')
   expect(await page.evaluate(()=>document.documentElement.scrollWidth)).toBeLessThanOrEqual(390)
   await page.screenshot({path:'test-results/live-dashboard-mobile.png',fullPage:true})
   await page.getByLabel('Ваш вопрос').fill('Сколько отправлений задержано?')

@@ -22,7 +22,7 @@ test('выбор листа, ошибка и повтор, замена отчё
   await page.locator('input[type=file]').setInputFiles('public/demo/regions.xlsx')
   await page.getByLabel('Лист книги').selectOption('Юг')
   await expect(page.getByRole('alert').filter({hasText:'временно недоступна'})).toBeVisible()
-  await page.getByLabel('Лист книги').selectOption('Юг')
+  await page.getByRole('button',{name:'Повторить',exact:true}).click()
   await expect(page.getByRole('heading',{name:'Юг',exact:true})).toBeVisible()
   await page.getByLabel('Ваш вопрос').fill('Сколько?')
   await page.getByRole('button',{name:'Спросить',exact:true}).click()

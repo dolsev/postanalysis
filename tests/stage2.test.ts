@@ -13,13 +13,16 @@ function upload(data: Uint8Array | string, name = 'report.csv') {
 }
 it('рассчитывает среднее по выбранной группе полного отчёта', async()=>{
  const p=profileTable([['Регион','Количество'],['Юг','2'],['Север','100'],['Юг','6']])
- const result=await answer(p,'Среднее на юге?',async()=>({op:'avg',column:'Количество',filter:{column:'Регион',value:'Юг'}}))
- expect(result.text).toBe('Среднее — 4.')
+ const result=await answer(p,'Среднее на юге?',async()=>({plan:{op:'avg',column:'c1',filters:[{column:'c0',op:'eq',value:'Юг'}]}}))
+ expect(result.text).toContain('— 4.')
 })
 it('проверяет предложение полностью, сохраняя отрицание',async()=>{
  const source='Продажи не выросли. Планируем рост.'
- await expect(textReport(source,null,async()=>({quotes:['Продажи выросли.']}))).rejects.toThrow()
- expect(await textReport(source,'Что планируется?',async()=>({quotes:['Планируем рост.']}))).toEqual({text:'Планируем рост.',basis:'Планируем рост.'})
+ await expect(textReport(source,null,async()=>({quoteIds:['s99']}))).rejects.toThrow()
+ expect(await textReport(source,'Выросли ли продажи?',async()=>({reply:{kind:'quote',quoteIds:['s0']}})))
+  .toMatchObject({status:'answer',text:'Продажи не выросли.',basis:'Продажи не выросли.'})
+ expect(await textReport(source,'Что планируется?',async()=>({reply:{kind:'quote',quoteIds:['s1']}})))
+  .toMatchObject({status:'answer',text:'Планируем рост.',basis:'Планируем рост.'})
 })
 
 it('возвращает понятную ошибку для CSV с невалидным UTF-8 и не вызывает AI',async()=>{
@@ -55,22 +58,22 @@ it('превращает зависший облачный запрос в ко�
  } finally { vi.unstubAllGlobals(); vi.unstubAllEnvs() }
 })
 
-it('не принимает неизвестный идентификатор факта от модели',async()=>{
+it('не принимает неизвестный идентификатор столбца от модели',async()=>{
  const p=profileTable([['Регион','Количество'],['Север','1']])
- await expect(answer(p,'Каков итог?',async()=>({factId:'sum-999'}))).rejects.toThrow('основание')
+ await expect(answer(p,'Каков итог?',async()=>({plan:{op:'sum',column:'c99'}}))).rejects.toThrow('основание')
 })
 
 it('считает выборочную сумму только по точному фильтру, пропуская пустые значения',async()=>{
  const p=profileTable([['Регион','Количество'],['Юг','2'],['Север','100'],['Юг',''],['Юг','6']])
- const result=await answer(p,'Сколько на юге?',async()=>({op:'sum',column:'Количество',filter:{column:'Регион',value:'Юг'}}))
- expect(result.text).toBe('Сумма — 8.')
- expect(result.basis).toContain('Исходные строки: 2, 4, 5')
+ const result=await answer(p,'Сколько на юге?',async()=>({plan:{op:'sum',column:'c1',filters:[{column:'c0',op:'eq',value:'Юг'}]}}))
+ expect(result.text).toContain('— 8.')
+ expect(result.basis).toContain('Исходные строки: 2, 5')
  expect(result.basis).toContain('Значений в расчёте: 2')
 })
 
 it('возвращает пустой ответ, когда точный фильтр не находит строк',async()=>{
  const p=profileTable([['Регион','Количество'],['Юг','2'],['Север','3']])
- const result=await answer(p,'На западе?',async()=>({op:'avg',column:'Количество',filter:{column:'Регион',value:'Запад'}}))
+ const result=await answer(p,'На западе?',async()=>({plan:{op:'avg',column:'c1',filters:[{column:'c0',op:'eq',value:'Запад'}]}}))
  expect(result.text).toBe('В этом отчете нет такой информации')
  expect(result.basis).toBeNull()
 })

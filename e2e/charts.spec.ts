@@ -9,9 +9,12 @@ test('три графика, точные таблицы, tooltip, перекл�
   page.on('pageerror',error=>browserErrors.push(error.message))
   page.on('console',message=>{if(message.type()==='error') browserErrors.push(message.text())})
   const profile = profileCSV(readFileSync('public/demo/logistics.csv'))
-  const dashboard = await analyze(profile,async()=>({factId:'sum-1',charts:[
-    {seriesId:'bar-1',type:'bar'}, {seriesId:'series-1-2',type:'line'}, {seriesId:'series-1-3',type:'donut'},
-  ]}))
+  const dashboard = await analyze(profile,async()=>({
+    semantics:[],
+    plans:[{op:'sum',column:'c1'},{op:'sum',column:'c1',groupBy:'c0'},{op:'sum',column:'c1',groupBy:'c2'},{op:'sum',column:'c1',groupBy:'c3'}],
+    hero:[0],
+    charts:[{plan:1,type:'bar'}, {plan:2,type:'line'}, {plan:3,type:'donut'}],
+  }))
   await page.route('**/api/analyze',route=>route.fulfill({json:dashboard}))
   for (const width of [390,768,1440]) {
     await page.setViewportSize({width,height:1000})

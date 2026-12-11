@@ -10,18 +10,32 @@ import { Chart, format } from '../lib/contracts'
 const colors = ['#0055a5', '#36a3ac', '#e3ad52', '#7b9fbe', '#386880', '#a8c6d6']
 const compact = (value: number) => value.toLocaleString('ru-RU', { notation: 'compact', maximumFractionDigits: 1 })
 const shortLabel = (label: string) => label.length > 14 ? label.slice(0, 13) + '…' : label
-const dateLabel = (label: string) => label.length === 10 ? label.slice(8) + '.' + label.slice(5, 7) : label.slice(5) + '.' + label.slice(0, 4)
-const isoLabel = (value: unknown) => Number.isFinite(Number(value)) ? new Date(Number(value)).toISOString().slice(0,10) : ''
+const quarterLabel = /^(\d{4})-Q([1-4])$/
+
+function timeValue(label: string) {
+  const quarter = quarterLabel.exec(label)
+  if (quarter) return Date.UTC(Number(quarter[1]), (Number(quarter[2]) - 1) * 3, 1)
+  return Date.parse((label.length === 7 ? `${label}-01` : label) + 'T00:00:00Z')
+}
+
+function periodLabel(value: unknown, grain: Chart['timeGrain'], short = false) {
+  const date = new Date(Number(value))
+  if (!Number.isFinite(date.getTime())) return ''
+  const iso = date.toISOString().slice(0, 10)
+  if (grain === 'quarter') return `${Math.floor(date.getUTCMonth() / 3) + 1} кв. ${iso.slice(0, 4)}`
+  if (grain === 'month') return short ? `${iso.slice(5, 7)}.${iso.slice(0, 4)}` : iso.slice(0, 7)
+  return short ? `${iso.slice(8)}.${iso.slice(5, 7)}` : iso
+}
 
 export default function ReportChart({ chart }: { chart: Chart }) {
   const [roundType, setRoundType] = useState(chart.type)
   const round = chart.type === 'pie' || chart.type === 'donut'
   const heading = chart.type === 'line' ? 'Динамика' : round ? 'Состав итога' : 'Сравнение'
-  const timePoints = chart.type === 'line' ? chart.points.map(point => ({
-    ...point, time: Date.parse((point.label.length === 7 ? point.label + '-01' : point.label) + 'T00:00:00Z'),
-  })) : []
+  const grain = chart.timeGrain ?? (chart.points[0]?.label.length === 7 ? 'month' : 'day')
+  const timePoints = chart.type === 'line' ? chart.points.map(point => ({ ...point, time: timeValue(point.label) })) : []
+  const pointEvidence = chart.points.some(point => point.basis)
   const tooltip = <Tooltip formatter={value => [format(Number(value)), chart.unit || 'Значение']}
-    labelFormatter={value => chart.type === 'line' ? isoLabel(value) : String(value)}
+    labelFormatter={value => chart.type === 'line' ? periodLabel(value, grain) : String(value)}
     contentStyle={{borderRadius:8,borderColor:'#ccdce9',fontSize:13}} />
 
   return <section className="chart-card" aria-label={chart.title}>
@@ -37,7 +51,7 @@ export default function ReportChart({ chart }: { chart: Chart }) {
       <ResponsiveContainer width="100%" height="100%" minWidth={0}>
         {chart.type === 'line' ? <LineChart data={timePoints} margin={{top:16,right:16,left:0,bottom:0}} accessibilityLayer>
           <CartesianGrid vertical={false} stroke="#e6edf3" />
-          <XAxis dataKey="time" type="number" scale="time" domain={['dataMin','dataMax']} tickFormatter={value => dateLabel(isoLabel(value))} tick={{fontSize:11}} tickLine={false} axisLine={false} minTickGap={20} />
+          <XAxis dataKey="time" type="number" scale="time" domain={['dataMin','dataMax']} tickFormatter={value => periodLabel(value, grain, true)} tick={{fontSize:11}} tickLine={false} axisLine={false} minTickGap={20} />
           <YAxis width={48} tickFormatter={compact} tick={{fontSize:11}} tickLine={false} axisLine={false} />
           {tooltip}
           <Line type="linear" dataKey="value" stroke="#0055a5" strokeWidth={2.5} dot={{r:4,fill:'#fff',strokeWidth:2}} activeDot={{r:6}} isAnimationActive={false} />
@@ -64,9 +78,9 @@ export default function ReportChart({ chart }: { chart: Chart }) {
     </ul>}
     <details className="chart-evidence"><summary>Данные и расчёт</summary>
       <p>{chart.basis || 'Проверенные наблюдения текущего отчёта.'}</p>
-      {chart.denominator !== undefined && <p>Общий итог — {format(chart.denominator)}. Доля = значение / общий итог × 100%.</p>}
-      <table><caption className="sr-only">{chart.title}</caption><thead><tr><th>{chart.dimension || 'Категория'}</th><th>{chart.unit || 'Значение'}</th></tr></thead>
-        <tbody>{chart.points.map(point => <tr key={point.label}><td>{point.label}</td><td>{format(point.value)}{round && chart.denominator ? ' · ' + format(point.value/chart.denominator*100) + '%' : ''}</td></tr>)}</tbody>
+      {round && chart.denominator !== undefined && <p>Общий итог — {format(chart.denominator)}. Доля = значение / общий итог × 100%.</p>}
+      <table><caption className="sr-only">{chart.title}</caption><thead><tr><th>{chart.dimension || 'Категория'}</th><th>{chart.unit || 'Значение'}</th>{pointEvidence && <th>Основание</th>}</tr></thead>
+        <tbody>{chart.points.map(point => <tr key={point.label}><td>{point.label}</td><td>{format(point.value)}{round && chart.denominator ? ' · ' + format(point.value/chart.denominator*100) + '%' : ''}</td>{pointEvidence && <td>{point.basis && <details><summary>Открыть</summary><p>{point.basis}</p></details>}</td>}</tr>)}</tbody>
       </table>
     </details>
   </section>

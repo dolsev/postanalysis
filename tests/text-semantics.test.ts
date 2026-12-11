@@ -1,0 +1,239 @@
+import { expect, it, vi } from 'vitest'
+import { NO_INFORMATION, ReportError } from '../lib/contracts'
+import { MODEL_CONTEXT_LIMIT } from '../lib/provider'
+import { textContextSchema, textReport } from '../lib/text'
+
+const actual = { semantics: 'amount', modality: 'actual' }
+const prose = 'В понедельник обработано 1200 отправлений, во вторник — 1500, из которых 200 доставлены с опозданием.'
+const observations = [
+  { ...actual, id: 'n0', metric: 'обработано', unit: 'отправлений', period: 'В понедельник' },
+  { ...actual, id: 'n1', inheritFrom: 'n0', period: 'во вторник' },
+  { ...actual, id: 'n2', metric: 'доставлены с опозданием', subsetOf: 'n1' },
+]
+const sum = { kind: 'aggregate', op: 'sum', anchorId: 'n0', scope: 'report' }
+
+it('проверяет категории, перечисленные в вопросе об одном периоде', async () => {
+  const places = ['Севере', 'Юге', 'Западе']
+  const source = places.map((place, index) => `На ${place} за январь обработано ${20 + index * 10} заказов.`).join(' ')
+  const rows = places.map((place, index) => ({
+    ...actual, id: 'n' + index, metric: 'обработано', unit: 'заказов', category: 'На ' + place, period: 'январь',
+  }))
+  const result = await textReport(source, 'Сколько заказов обработано за январь на Севере и Юге вместе?', async () => ({
+    ...sum, scope: 'periods', periodIds: ['n0', 'n1'], observations: rows,
+  }))
+  expect(result).toMatchObject({ status: 'answer', text: 'Сумма — 50 заказов.' })
+  expect(result.basis).not.toContain('Западе')
+})
+
+it('не создаёт категорию из повторённой единицы измерения', async () => {
+  const raw = observations.slice(0, 2).map(item => ({ ...item, category: 'отправлений' }))
+  const { textContext } = await textReport(prose, null, async () => ({ quoteIds: ['s0'], observations: raw.slice(0, 1) }))
+  const result = await textReport(prose, 'Сколько отправлений обработано за понедельник и вторник вместе?', async () => ({
+    ...sum, scope: 'period', periodIds: ['n0', 'n1'], observations: raw,
+  }), [], { context: textContext })
+  expect(result).toMatchObject({ status: 'limited', text: expect.stringContaining('2 700 отправлений') })
+})
+
+it('восстанавливает точное название меры из ответа, где модель включила единицу в название', async () => {
+  const source = 'На Севере за январь обработано 20 заказов. На Юге за январь обработано 30 заказов.'
+  const rows = ['На Севере', 'На Юге'].map((category, index) => ({
+    ...actual, id: 'n' + index, metric: 'заказов обработано', unit: 'заказов', period: 'январь', category,
+  }))
+  const result = await textReport(source, 'Сколько заказов обработано за январь?', async () => ({ ...sum, observations: rows }))
+  expect(result).toMatchObject({ status: 'answer', text: 'Сумма — 50 заказов.' })
+})
+
+it('проверяет разные числовые упоминания, наследует показатель, строит график с дословными основаниями', async () => {
+  const choose = vi.fn(async (_prompt: string, data: unknown) => {
+    expect(data).toMatchObject({
+      source: { s0: prose },
+      mentions: { n0: ['s0', '1200', 25], n1: ['s0', '1500', 56], n2: ['s0', '200', 73] },
+    })
+    return { quoteIds: ['s0'], observations }
+  })
+  const result = await textReport(prose, null, choose)
+  expect(choose).toHaveBeenCalledTimes(1)
+  expect(result.narrative).toBe(prose)
+  expect(result.chart?.points).toEqual([
+    { label: 'В понедельник', value: 1200, basis: prose },
+    { label: 'во вторник', value: 1500, basis: prose },
+  ])
+  expect(textContextSchema.safeParse(result.textContext).success).toBe(true)
+  expect(result.textContext.observations[2]).toMatchObject({ scope: 'part', subsetOf: 'n1' })
+  expect(JSON.stringify(result.textContext)).not.toContain('отправлений')
+})
+
+it('вычисляет долю только относительно проверенного целого и повторно использует снимок в чате', async () => {
+  const { textContext } = await textReport(prose, null, async () => ({ quoteIds: ['s0'], observations }))
+  const ask = vi.fn(async (_prompt: string, data: unknown) => {
+    expect(data).toMatchObject({ observations: [{ id: 'n0' }, { id: 'n1' }, { id: 'n2', subsetOf: 'n1' }] })
+    expect(data).not.toHaveProperty('mentions')
+    return { reply: { kind: 'share', partId: 'n2' } }
+  })
+  const reply = await textReport(prose, 'Какой процент вторничных отправлений опоздал?', ask, [], { context: textContext })
+  expect(ask).toHaveBeenCalledTimes(1)
+  expect(reply).toMatchObject({ status: 'answer', text: 'Доля — 13,333333%.' })
+  expect(reply.basis).toBe(prose + '\nРасчёт: 200 / 1 500 × 100%.')
+  expect(reply.referent?.observationIds).toEqual(['n1', 'n2'])
+  const badRelation = observations.map(item => item.id === 'n2' ? { ...item, subsetOf: 'n0' } : item)
+  expect(await textReport(prose, 'Какова доля?', async () =>
+    ({ observations: badRelation, reply: { kind: 'share', partId: 'n2' } }))).toMatchObject({ status: 'unsupported' })
+})
+
+it('дополняет частичный снимок в том же вызове и принимает точное повторение унаследованной единицы', async () => {
+  const { textContext } = await textReport(prose, null, async () => ({ quoteIds: ['s0'], observations: observations.slice(0, 2) }))
+  const choose = vi.fn(async (_prompt: string, data: unknown) => {
+    expect(data).toMatchObject({ observations: [{ id: 'n0' }, { id: 'n1' }], mentions: { n2: ['s0', '200', 73] } })
+    expect(data).not.toHaveProperty('mentions.n0')
+    return {
+      reply: { kind: 'share', partId: 'n2' },
+      observations: [{ ...observations[2], unit: 'отправлений', period: 'во вторник' }],
+    }
+  })
+  expect(await textReport(prose, 'Какой процент вторничных отправлений опоздал?', choose, [], { context: textContext }))
+    .toMatchObject({ status: 'answer', text: 'Доля — 13,333333%.' })
+  expect(choose).toHaveBeenCalledTimes(1)
+})
+
+it('включает все прямо названные периоды и исключает факты за другие дни', async () => {
+  const source = prose + ' В пятницу обработано 900 отправлений.'
+  const rows = [...observations, { ...actual, id: 'n3', metric: 'обработано', unit: 'отправлений', period: 'В пятницу' }]
+  const question = 'Сколько отправлений обработано за понедельник и вторник вместе?'
+  const calculate = async (plan: object) => textReport(source, question, async () => ({ observations: rows, reply: plan }))
+  for (const plan of [
+    { ...sum, scope: 'periods', periodIds: ['n0', 'n1'] },
+    { ...sum, scope: 'period' },
+  ]) {
+    const result = await calculate(plan)
+    expect(result).toMatchObject({ status: 'answer', text: 'Сумма — 2 700 отправлений.' })
+    expect(result.referent?.observationIds).toEqual(['n0', 'n1'])
+    expect(result.basis).not.toContain('900')
+  }
+  const direct = await textReport(source, question, async () => ({
+    ...sum, scope: 'report', periodIds: ['n0', 'n1'], observations: rows,
+  }))
+  expect(direct).toMatchObject({ status: 'answer', text: 'Сумма — 2 700 отправлений.' })
+  await expect(textReport(source, question, async () => ({ ...sum, anchorId: 's0' })))
+    .rejects.toMatchObject({ code: 'model_output', status: 502 })
+})
+
+it('считает в одном вызове без снимка, сохраняет контекст предыдущего вопроса', async () => {
+  const choose = vi.fn(async (_prompt: string, data: unknown) => {
+    expect(data).toMatchObject({ previousQuestions: ['Что произошло во вторник?'], question: 'А насколько больше?' })
+    return { observations, reply: { kind: 'compare', op: 'difference', baseId: 'n0', currentId: 'n1' } }
+  })
+  const result = await textReport(prose, 'А насколько больше?', choose, ['Что произошло во вторник?'])
+  expect(result).toMatchObject({ status: 'answer', text: 'Разность — 300 отправлений.' })
+  expect(choose).toHaveBeenCalledTimes(1)
+})
+
+it('отличает дату от числа показателя и сохраняет полную цитату с сокращением', async () => {
+  const source = 'На участке Север 12.02.2026 обработано 130 заявок. Узел Запад обработал 65 шт. за утреннюю смену.'
+  const result = await textReport(source, null, async (_prompt, payload) => {
+    expect(payload).toHaveProperty('mentions.n0.1', '130')
+    expect(payload).toHaveProperty('mentions.n1.1', '65')
+    expect(payload).not.toHaveProperty('mentions.n2')
+    return {
+      quoteIds: ['s1'],
+      observations: [
+        { ...actual, id: 'n0', metric: 'обработано', period: '12.02.2026', unit: 'заявок' },
+        { ...actual, id: 'n1', metric: 'обработал', unit: 'шт.' },
+      ],
+    }
+  })
+  expect(result.textContext.complete).toBe(true)
+  expect(result.narrative).toBe('Узел Запад обработал 65 шт. за утреннюю смену.')
+})
+
+it('отбрасывает конфликтующие привязки одного числа, сохраняя другое подтверждённое наблюдение', async () => {
+  const source = 'На складе Север через док Восток обработано 100 отправлений. На складе Запад обработано 40 отправлений.'
+  const first = { ...actual, id: 'n0', metric: 'обработано', unit: 'отправлений', category: 'Север' }
+  const duplicates = [first, { ...first, category: 'Восток' }, { ...first, id: 'n1', category: 'Запад' }]
+  const result = await textReport(source, 'Сколько всего отправлений?', async () =>
+    ({ observations: duplicates, reply: { ...sum, anchorId: 'n1' } }))
+  expect(result).toMatchObject({ status: 'limited', text: 'По подтверждённым наблюдениям сумма — 40 отправлений.' })
+  expect(result.referent?.observationIds).toEqual(['n1'])
+})
+
+it.each([
+  ['Узел Север: доставка 98%. Узел Юг: доставка 80%.', 'доставка', '%', 'sum'],
+  ['Узел Север: среднее время — 2 минуты. Узел Юг: среднее время — 10 минуты.', 'среднее время', 'минуты', 'avg'],
+  ['Узел Север: остаток 40 заявок. Узел Юг: остаток 70 заявок.', 'остаток', 'заявок', 'sum'],
+])('ограничивает неаддитивные показатели: %s', async (source, metric, unit, op) => {
+  const rows = ['Север', 'Юг'].map((category, i) => ({ ...actual, id: 'n' + i, metric, unit, category }))
+  const result = await textReport(source, 'Каков общий показатель?', async () => ({ observations: rows, reply: { ...sum, op } }))
+  expect(result.status).toBe('unsupported')
+  expect(result.basis).toBeNull()
+})
+
+it('проверяет модальность независимо от маркировки модели, включая два упоминания в одной строке', async () => {
+  const source = 'План охвата 80 и факт охвата 70. Прогноз охвата 95. Пункт не обработал 25 заявок. Пункт обработал около 95 заявок. Если узел закроется, пункт обработает 85 заявок. Узел обработал на 10 заявок меньше. Пункт может обработать 55 заявок.'
+  const metrics = ['охвата', 'охвата', 'охвата', 'обработал', 'обработал', 'обработает', 'обработал', 'обработать']
+  const result = await textReport(source, null, async () => ({
+    quoteIds: ['s0'], observations: metrics.map((metric, i) => ({ ...actual, id: 'n' + i, metric })),
+  }))
+  expect(result.textContext.observations.map(item => item.modality)).toEqual([
+    'plan', 'actual', 'forecast', 'negated', 'approximate', 'conditional', 'comparison', 'conditional',
+  ])
+})
+
+it('не складывает периоды с возможным перекрытием и одноимённые показатели в разных единицах', async () => {
+  const overlapping = 'За январь обработано 40 заявок. За первый квартал обработано 70 заявок.'
+  const periodData = ['январь', 'первый квартал'].map((period, i) =>
+    ({ ...actual, id: 'n' + i, metric: 'обработано', unit: 'заявок', period }))
+  const mixed = 'Север: оборот 40 USD. Юг: оборот 70 руб.'
+  const mixedData = [{ category: 'Север', unit: 'USD' }, { category: 'Юг', unit: 'руб.' }].map((fields, i) =>
+    ({ ...actual, ...fields, id: 'n' + i, metric: 'оборот' }))
+  for (const [source, rows] of [[overlapping, periodData], [mixed, mixedData]] as const) {
+    expect(await textReport(source, 'Каков общий итог?', async () => ({ observations: rows, reply: sum })))
+      .toMatchObject({ status: 'unsupported' })
+  }
+})
+
+it('учитывает масштаб единицы, даже если модель скопировала только валюту', async () => {
+  const source = 'Север: оборот 40 тыс. руб. Юг: оборот 70 руб.'
+  const rows = ['Север', 'Юг'].map((category, i) => ({ ...actual, id: 'n' + i, metric: 'оборот', unit: 'руб.', category }))
+  const dashboard = await textReport(source, null, async () => ({ quoteIds: ['s0'], observations: rows }))
+  const unit = dashboard.textContext.observations[0].unit
+  expect(unit && source.slice(unit[0], unit[0] + unit[1])).toBe('тыс. руб.')
+  expect(await textReport(source, 'Каков общий оборот?', async () =>
+    ({ reply: sum }), [], { context: dashboard.textContext })).toMatchObject({ status: 'unsupported' })
+})
+
+it('не заимствует единицу у соседнего числа', async () => {
+  const source = 'Узел обработал 40 заявок и открыл 3 позиции.'
+  const result = await textReport(source, null, async () => ({
+    quoteIds: ['s0'],
+    observations: [
+      { ...actual, id: 'n0', metric: 'обработал', unit: 'позиции' },
+      { ...actual, id: 'n1', metric: 'открыл', unit: 'позиции' },
+    ],
+  }))
+  expect(result.textContext.observations.map(item => item.id)).toEqual(['n1'])
+  expect(result.narrative).toBe(source)
+})
+
+it('различает отсутствие данных, уточнение, неподдерживаемый расчёт и техническое нарушение контракта', async () => {
+  const question = 'Кто был директором?'
+  expect(await textReport(prose, question, async () => ({ reply: { kind: 'no_information' } })))
+    .toMatchObject({ status: 'no_information', text: NO_INFORMATION, basis: null })
+  for (const kind of ['clarify', 'unsupported']) {
+    expect(await textReport(prose, question, async () => ({ reply: { kind } }))).toMatchObject({ status: kind })
+  }
+  await expect(textReport(prose, question, async () => ({ reply: { kind: 'quote', quoteIds: ['s99'] } })))
+    .rejects.toMatchObject({ code: 'model_output', status: 502 })
+  await expect(textReport(prose, question, async () => { throw new ReportError('unavailable', 'Тест.', 503) }))
+    .rejects.toMatchObject({ code: 'unavailable', status: 503 })
+})
+
+it('ограничивает сериализованный контекст при длинном тексте и истории до обращения к провайдеру', async () => {
+  const long = ('Узел отчитался: ' + '"'.repeat(115) + '\n').repeat(86)
+  const history = Array.from({ length: 4 }, () => 'в'.repeat(500))
+  const choose = vi.fn(async (_prompt: string, data: unknown) => {
+    expect(JSON.stringify(data).length).toBeLessThanOrEqual(MODEL_CONTEXT_LIMIT)
+    expect(data).toHaveProperty('truncated', true)
+    return { reply: { kind: 'no_information' } }
+  })
+  expect(await textReport(long, 'Что произошло?', choose, history)).toMatchObject({ status: 'limited' })
+  expect(choose).toHaveBeenCalledTimes(1)
+})

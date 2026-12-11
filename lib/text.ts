@@ -1,102 +1,505 @@
 import { z } from 'zod'
-import type { Choose } from './provider'
-import { format, NO_INFORMATION, ReportError, Series, TEXT_LIMIT } from './contracts'
+import { format, NO_INFORMATION, ReportError, TEXT_LIMIT, type ChatResult, type Dashboard, type Series } from './contracts'
 import { numberOf } from './profile'
+import { MODEL_CONTEXT_LIMIT, type Choose } from './provider'
 
-const observationSchema = z.object({
-  quote: z.string().min(1), metric: z.string().min(1).max(100),
-  value: z.number().finite(), unit: z.string().max(40),
-  category: z.string().max(100), period: z.string().max(100),
+const MAX_OBSERVATIONS = 12
+const segmentId = z.string().regex(/^s\d{1,5}$/)
+const mentionId = z.string().regex(/^n\d{1,5}$/)
+const quoteIds = z.array(segmentId).max(2)
+const span = z.tuple([z.number().int().min(0).max(TEXT_LIMIT), z.number().int().min(1).max(100)])
+const semantics = z.enum(['amount', 'ratio', 'average', 'stock', 'cumulative', 'identifier', 'unknown'])
+const modality = z.enum(['actual', 'plan', 'forecast', 'approximate', 'negated', 'comparison', 'conditional', 'unknown'])
+const storedObservation = z.object({
+  id: mentionId, metric: span, unit: span.optional(), category: span.optional(), period: span.optional(),
+  semantics, modality, scope: z.enum(['detail', 'total', 'part']), subsetOf: mentionId.optional(),
 }).strict()
-type Observation = z.infer<typeof observationSchema> & { id: string; status: 'actual' | 'uncertain' }
-const invalid = () => new ReportError('model_output', 'Не удалось подтвердить наблюдение в тексте.', 502)
 
-function anchor(label: string, quote: string) {
-  if (!label || quote.toLowerCase().includes(label.toLowerCase())) return label
-  const words = quote.match(/[\p{L}]+/gu) ?? []
-  const parts = label.match(/[\p{L}]+/gu) ?? []
-  if (!parts.length) throw invalid()
-  return parts.map(part => {
-    const candidates = [...new Set(words.filter(word => {
-      const start = part.toLowerCase()
-      const target = word.toLowerCase()
-      return target === start || (start.length >= 2 && target.startsWith(start) && /^(е|а|у|ом|ы|и|ов|ей|ами|ах|ям|ях)$/.test(target.slice(start.length)))
-    }))]
-    if (candidates.length !== 1) throw invalid()
-    return candidates[0]
-  }).join(' ')
+export const textContextSchema = z.object({
+  observations: z.array(storedObservation).max(MAX_OBSERVATIONS),
+  complete: z.boolean(),
+}).strict()
+export const textReferentSchema = z.object({
+  segmentIds: quoteIds,
+  observationIds: z.array(mentionId).max(MAX_OBSERVATIONS),
+}).strict()
+
+export type TextContext = z.infer<typeof textContextSchema>
+export type TextReferent = z.infer<typeof textReferentSchema>
+type TextOptions = { context?: TextContext; referent?: TextReferent }
+type TextDashboard = Dashboard & { textContext: TextContext }
+type TextReply = ChatResult & { referent?: TextReferent }
+type Stored = z.infer<typeof storedObservation>
+type Span = z.infer<typeof span>
+type Segment = { id: string; text: string; start: number }
+type Mention = { id: string; segment: Segment; start: number; raw: string; value: number; clauseStart: number; clauseEnd: number }
+type Observation = Omit<Stored, 'metric' | 'unit' | 'category' | 'period'> & {
+  metric: string; unit: string; category: string; period: string; value: number; segment: Segment
 }
 
-function verify(text: string, quotes: string[], observations: z.infer<typeof observationSchema>[]) {
-  const sentences = text.split(/(?<=[.!?])\s+|\n+/).map(s => s.trim()).filter(Boolean)
-  if (quotes.some(q => !sentences.includes(q))) throw invalid()
-  return observations.map((item, index): Observation => {
-    if (!sentences.includes(item.quote)) throw invalid()
-    // A single numeric mention avoids assigning another value or date to the metric.
-    const mentions = item.quote.match(/[+-]?\d+(?:[ \u00a0\u202f]\d{3})*(?:[.,]\d+)?/g) ?? []
-    if (mentions.length !== 1 || numberOf(mentions[0]) !== item.value) throw invalid()
-    if (/номер|идентификатор|телефон|артикул|^год|^дата/i.test(item.metric)) throw invalid()
-    const metric = anchor(item.metric, item.quote)
-    const unit = anchor(item.unit, item.quote)
-    const category = anchor(item.category, item.quote)
-    const period = anchor(item.period, item.quote)
-    const uncertain = /план|прогноз|ожида|будет|будут|примерно|около|приблиз|(?:^|\s)не\s|менее|более|до\s+\d|от\s+\d/i.test(item.quote)
-    return { ...item, metric, unit, category, period, id: 'observation-' + index, status: uncertain ? 'uncertain' : 'actual' }
+const anchorText = z.string().trim().min(1).max(100)
+const candidate = z.object({
+  id: mentionId,
+  metric: anchorText.optional(), unit: anchorText.optional(), category: anchorText.optional(), period: anchorText.optional(),
+  semantics: semantics.default('unknown'), modality: modality.default('unknown'),
+  inheritFrom: mentionId.optional(), subsetOf: mentionId.optional(),
+}).strict()
+const rawObservations = z.array(z.unknown()).max(MAX_OBSERVATIONS).default([])
+const extraction = z.object({ quoteIds, observations: rawObservations }).strict()
+const replyChoice = z.discriminatedUnion('kind', [
+  z.object({ kind: z.literal('quote'), quoteIds: quoteIds.min(1) }).strict(),
+  z.object({
+    kind: z.literal('aggregate'), op: z.enum(['sum', 'avg', 'min', 'max']), anchorId: mentionId,
+    scope: z.enum(['period', 'periods', 'category', 'report']),
+    periodIds: z.array(mentionId).min(2).max(MAX_OBSERVATIONS).optional(),
+  }).strict(),
+  z.object({ kind: z.literal('share'), partId: mentionId }).strict(),
+  z.object({ kind: z.literal('compare'), op: z.enum(['difference', 'change']), baseId: mentionId, currentId: mentionId }).strict(),
+  z.object({ kind: z.literal('clarify') }).strict(),
+  z.object({ kind: z.literal('unsupported') }).strict(),
+  z.object({ kind: z.literal('no_information') }).strict(),
+])
+const response = z.object({ reply: replyChoice, observations: rawObservations }).strict()
+type Calculation = Extract<z.infer<typeof replyChoice>, { kind: 'aggregate' | 'share' | 'compare' }>
+
+function readReply(raw: unknown) {
+  if (raw && typeof raw === 'object' && 'kind' in raw) {
+    const { observations, ...reply } = raw as { observations?: unknown }
+    return response.safeParse({ reply, observations })
+  }
+  return response.safeParse(raw)
+}
+
+const invalid = () => new ReportError('model_output', 'Не удалось подтвердить наблюдение в тексте.', 502)
+const unsupported: TextReply = { status: 'unsupported', text: 'Из этих наблюдений нельзя надёжно выполнить запрошенный расчёт.', basis: null }
+const limited: TextReply = { status: 'limited', text: 'Часть отчёта выходит за пределы надёжного анализа. Для полного ответа нужны более конкретные данные.', basis: null }
+const sentenceSegmenter = new Intl.Segmenter('ru', { granularity: 'sentence' })
+const partMarker = /^\s*(?:из (?:них|которых)|в том числе|включая)(?=\s|[,.;:]|$)/i
+const identifier = /^(?:идентификатор|номер|артикул|телефон|код|инн|год|дата)(?=\s|$)/i
+const lexical = /[\p{L}\p{N}]/u
+
+function sourceSegments(text: string) {
+  const segments: Segment[] = []
+  for (const line of text.matchAll(/[^\r\n]+/g)) {
+    for (const { segment, index } of sentenceSegmenter.segment(line[0])) {
+      const trimmed = segment.trim()
+      if (trimmed) segments.push({ id: 's' + segments.length, text: trimmed, start: line.index + index + segment.length - segment.trimStart().length })
+    }
+  }
+  return segments
+}
+
+function numberMentions(segments: Segment[]) {
+  const mentions: Mention[] = []
+  for (const segment of segments) {
+    const raw = segment.text
+    const dates = [...raw.matchAll(/\d{4}-\d{2}-\d{2}|\d{1,2}[./]\d{1,2}[./]\d{2,4}|\d{1,2}:\d{2}(?::\d{2})?|\d{1,2}\s+(?:января|февраля|марта|апреля|мая|июня|июля|августа|сентября|октября|ноября|декабря)(?:\s+\d{4})?|\d{4}(?=\s*(?:г\.|год))/gi)]
+    const separators = /[;,](?=\s|$)|\s+(?:(?:и|а)\s+)?(?=(?:факт(?:ически)?|план(?:ово)?|прогноз)(?:\s|:|$))/gi
+    const boundaries = [0, ...[...raw.matchAll(separators)].map(boundary => boundary.index + boundary[0].length), raw.length]
+    let clause = 0
+    for (const match of raw.matchAll(/[+−-]?\d+(?:[ \u00a0\u202f]\d{3})*(?:[.,]\d+)?/g)) {
+      const value = numberOf(match[0].replace('−', '-'))
+      if (value === null || dates.some(date => match.index >= date.index && match.index < date.index + date[0].length)) continue
+      const before = raw.slice(Math.max(0, match.index - 30), match.index)
+      if (/(?:№|(?:номер|идентификатор|телефон|артикул|код|ИНН|филиал|узел|склад|отделение)\s+)\s*[:#№]?\s*$/i.test(before)
+          || lexical.test(raw[match.index - 1] ?? '')
+          || lexical.test(raw[match.index + match[0].length] ?? '')) continue
+      while (boundaries[clause + 1] <= match.index) clause++
+      mentions.push({
+        id: 'n' + mentions.length, segment, start: segment.start + match.index, raw: match[0], value,
+        clauseStart: segment.start + boundaries[clause], clauseEnd: segment.start + boundaries[clause + 1],
+      })
+    }
+  }
+  return mentions
+}
+
+function anchored(text: string, start: number, end: number, label?: string): Span | undefined {
+  if (!label) return undefined
+  const clause = text.slice(start, end).toLowerCase()
+  const term = label.toLowerCase()
+  let found: Span | undefined
+  for (let matchAt = clause.indexOf(term); matchAt !== -1; matchAt = clause.indexOf(term, matchAt + term.length)) {
+    const left = clause[matchAt - 1] ?? ''
+    const right = clause[matchAt + term.length] ?? ''
+    if ((!lexical.test(term[0]) || !lexical.test(left)) && (!lexical.test(term.at(-1)!) || !lexical.test(right))) {
+      if (found) return undefined
+      found = [start + matchAt, term.length]
+    }
+  }
+  return found
+}
+
+function readSpan(text: string, range?: Span) {
+  return range ? text.slice(range[0], range[0] + range[1]) : ''
+}
+
+function metricWithoutUnit(metric: string | undefined, unit: string) {
+  if (!metric || !unit) return
+  const label = metric.trim()
+  const lower = label.toLowerCase()
+  const suffix = ' ' + unit.toLowerCase()
+  if (lower.endsWith(suffix)) return label.slice(0, -suffix.length).trim()
+  const prefix = unit.toLowerCase() + ' '
+  if (lower.startsWith(prefix)) return label.slice(prefix.length).trim()
+}
+
+function foundModality(clause: string): Stored['modality'] | undefined {
+  if (/(?:^|[\s(])если\s|может\s|могут\s|могл[аи]?\s|при условии|при сценарии|в случае/i.test(clause)) return 'conditional'
+  if (/(?:^|[\s(])не\s(?!менее|более)/i.test(clause)) return 'negated'
+  if (/примерно|около|приблиз|порядка|не менее|не более|[~≈±]\s*\d|(?:^|\s)(?:до|от)\s+\d|\d+\s*[-–—]\s*\d+/i.test(clause)) return 'approximate'
+  if (/меньше|больше|выше|ниже|превыс|снизил|сократил|отклонен|разниц/i.test(clause)) return 'comparison'
+  if (/план|целев|норматив/i.test(clause)) return 'plan'
+  if (/прогноз|ожида|будет|будут/i.test(clause)) return 'forecast'
+}
+
+function foundSemantics(clause: string, metric: string, unit: string): Stored['semantics'] | undefined {
+  if (identifier.test(metric)) return 'identifier'
+  const qualifier = [clause, metric, unit].join(' ')
+  if (/%|процент|дол[яиюе]|коэффициент|SLA|rate|п\.\s*п\./i.test(metric + ' ' + unit)) return 'ratio'
+  if (/средн|mean|average/i.test(qualifier)) return 'average'
+  if (/остат(?:ок|к)|баланс|запас|snapshot/i.test(qualifier)) return 'stock'
+  if (/накопитель|нарастающ|с начала|cumulative|YTD/i.test(qualifier)) return 'cumulative'
+}
+
+function verifiedContext(
+  text: string, rawItems: unknown[], mentions: Mention[], available: Set<string>, sourceComplete: boolean, existing?: TextContext,
+): TextContext {
+  const emitted = new Map<string, z.infer<typeof candidate>>()
+  const duplicates = new Set<string>()
+  for (const raw of rawItems) {
+    const parsed = candidate.safeParse(raw)
+    if (!parsed.success || !available.has(parsed.data.id)) continue
+    if (emitted.has(parsed.data.id)) duplicates.add(parsed.data.id)
+    emitted.set(parsed.data.id, parsed.data)
+  }
+  const accepted = new Map(existing?.observations.map(item => [item.id, item]))
+  for (let index = 0; index < mentions.length; index++) {
+    const mention = mentions[index]
+    const item = emitted.get(mention.id)
+    if (!item || duplicates.has(mention.id) || accepted.has(mention.id)) continue
+    const prior = mentions[index - 1]
+    const next = mentions[index + 1]
+    const adjacent = prior && prior.segment.id === mention.segment.id && prior.clauseStart !== mention.clauseStart
+    const prefix = text.slice(mention.clauseStart, mention.start)
+    const part = partMarker.test(prefix)
+    const parallel = /^\s*(?:а\s+)?\S.+[—–:]\s*$/.test(prefix)
+      && !/(?:не|вместо|против|план|факт|прогноз)\s*[-—–:]?\s*$/i.test(prefix)
+    const inherited = adjacent && parallel && item.inheritFrom === prior.id ? accepted.get(prior.id) : undefined
+    const parent = adjacent && part && (!item.subsetOf || item.subsetOf === prior.id) ? accepted.get(prior.id) : undefined
+    const labelStart = prior?.segment.id === mention.segment.id && prior.clauseStart === mention.clauseStart
+      ? prior.start + prior.raw.length : mention.clauseStart
+    const labelEnd = next?.segment.id === mention.segment.id && next.clauseStart === mention.clauseStart
+      ? next.start : mention.clauseEnd
+    const find = (label?: string) => anchored(text, labelStart, labelEnd, label)
+    const exactOrInherited = (label?: string, priorSpan?: Span) => find(label)
+      ?? (!label || key(label) === key(readSpan(text, priorSpan)) ? priorSpan : undefined)
+    let unit = exactOrInherited(item.unit, inherited?.unit ?? parent?.unit)
+    const metric = exactOrInherited(item.metric, inherited?.metric) ?? find(metricWithoutUnit(item.metric, readSpan(text, unit)))
+    const period = exactOrInherited(item.period, parent?.period)
+    const duplicatedLabel = [readSpan(text, metric), readSpan(text, unit), readSpan(text, period)]
+      .filter(Boolean).some(label => periodKey(label) === periodKey(item.category ?? ''))
+    const categoryLabel = duplicatedLabel ? undefined : item.category
+    const category = exactOrInherited(categoryLabel, parent?.category)
+    if (!metric || (item.unit && !unit) || (categoryLabel && !category) || (item.period && !period)
+        || (item.inheritFrom && !inherited) || (item.subsetOf && !parent)) continue
+    const clause = text.slice(mention.clauseStart, mention.clauseEnd)
+    const numericEnd = mention.start + mention.raw.length
+    const suffix = text.slice(numericEnd, labelEnd)
+    const percentage = /^\s*(%|п\.\s*п\.|процент(?:ов|а)?)(?=$|\s|[.,;:)])/i.exec(suffix)
+    if (percentage) unit = [numericEnd + percentage[0].length - percentage[1].length, percentage[1].length]
+    const scale = /^\s*((?:тыс|млн|млрд|трлн)\.?)(?=$|\s|[.,;:)])/i.exec(suffix)
+    if (scale) {
+      const start = numericEnd + scale[0].length - scale[1].length
+      const end = numericEnd + scale[0].length
+      if (unit && unit[0] >= end && !text.slice(end, unit[0]).trim() && unit[0] + unit[1] - start <= 100) {
+        unit = [start, unit[0] + unit[1] - start]
+      }
+      else if (!unit || unit[0] !== start) unit = undefined
+    }
+    const measure = foundSemantics(clause, readSpan(text, metric), readSpan(text, unit))
+      ?? inherited?.semantics ?? item.semantics
+    const condition = /^\s*(?:если|при условии|в случае)\s/i.test(mention.segment.text)
+    const status = condition ? 'conditional' : foundModality(clause) ?? (inherited && inherited.modality !== 'actual' ? inherited.modality : item.modality)
+    if (measure === 'identifier') continue
+    const compatibleParent = parent && measure === 'amount' && parent.semantics === 'amount'
+      && status === 'actual' && parent.modality === 'actual'
+      && mention.value >= 0 && prior.value > 0 && mention.value <= prior.value && Boolean(unit)
+      && readSpan(text, unit) === readSpan(text, parent.unit)
+      && readSpan(text, category) === readSpan(text, parent.category)
+      && readSpan(text, period) === readSpan(text, parent.period)
+    accepted.set(mention.id, {
+      id: mention.id, metric, unit, category, period, semantics: measure, modality: status,
+      scope: part ? 'part' : /(?:^|[\s(])(итого|всего|общий итог)(?=\s|[:;,.)]|$)/i.test(clause) ? 'total' : 'detail',
+      ...(compatibleParent ? { subsetOf: parent.id } : {}),
+    })
+  }
+  const observations = mentions.flatMap(mention => {
+    const item = accepted.get(mention.id)
+    return item ? [item] : []
+  }).slice(0, MAX_OBSERVATIONS)
+  return { observations, complete: sourceComplete && mentions.length === observations.length }
+}
+
+function observationsFrom(text: string, mentions: Mention[], context: TextContext): Observation[] {
+  const lookup = new Map(mentions.map(mention => [mention.id, mention]))
+  return context.observations.flatMap(item => {
+    const mention = lookup.get(item.id)
+    if (!mention) return []
+    return [{
+      ...item, value: mention.value, segment: mention.segment,
+      metric: readSpan(text, item.metric), unit: readSpan(text, item.unit),
+      category: readSpan(text, item.category), period: readSpan(text, item.period),
+    }]
   })
 }
 
-function comparable(items: Observation[]) {
-  const first = items[0]
-  return items.length > 0 && items.every(i => i.status === 'actual' && i.metric === first.metric && i.unit === first.unit && i.period === first.period)
-    && items.every(i => i.category && !/итого|всего|из них|в том числе/i.test(i.quote))
-    && new Set(items.map(i => i.category)).size === items.length
+function packSource(
+  segments: Segment[], mentions: Mention[], question: string | null, previousQuestions: string[],
+  cached: Observation[] | undefined, complete: boolean, referent?: TextReferent,
+) {
+  const source: Record<string, string> = {}
+  const candidates: Record<string, [string, string, number]> = {}
+  const observations = cached?.map(({ segment, ...item }) => ({ ...item, segmentId: segment.id }))
+  const history = previousQuestions.slice()
+  const payload = {
+    source,
+    ...(observations ? { observations } : {}),
+    ...(!complete ? { mentions: candidates } : {}),
+    ...(question ? { question, previousQuestions: history, referent } : {}),
+    truncated: false,
+  }
+  const bySegment = new Map<string, Mention[]>()
+  const known = new Set(cached?.map(item => item.id))
+  const missing = complete ? [] : mentions.filter(mention => !known.has(mention.id))
+  for (const mention of missing.slice(0, 80)) {
+    const group = bySegment.get(mention.segment.id) ?? []
+    group.push(mention)
+    bySegment.set(mention.segment.id, group)
+  }
+  const costOf = (key: string, value: unknown) => JSON.stringify(key).length + 1 + JSON.stringify(value).length
+  const description = (mention: Mention): [string, string, number] => [mention.segment.id, mention.raw, mention.start - mention.segment.start]
+  const contentLength = segments.reduce((total, segment) => total + costOf(segment.id, segment.text) + 1, 0)
+    + [...bySegment.values()].flat().reduce((total, mention) => total + costOf(mention.id, description(mention)) + 1, 0)
+  while (history.length && JSON.stringify(payload).length + contentLength > MODEL_CONTEXT_LIMIT) history.shift()
+  let remaining = MODEL_CONTEXT_LIMIT - JSON.stringify(payload).length
+  const visible = new Set<string>()
+  const available = new Set<string>()
+  const citedSegments = new Set(observations?.map(item => item.segmentId))
+  const priority = segments.filter(segment => bySegment.has(segment.id) || citedSegments.has(segment.id))
+  const prioritized = new Set(priority.map(segment => segment.id))
+  for (const segment of [...priority, ...segments.filter(segment => !prioritized.has(segment.id))]) {
+    const cost = costOf(segment.id, segment.text) + Number(visible.size > 0)
+    if (cost > remaining) continue
+    source[segment.id] = segment.text
+    visible.add(segment.id)
+    remaining -= cost
+    for (const mention of bySegment.get(segment.id) ?? []) {
+      const entry = description(mention)
+      const mentionCost = costOf(mention.id, entry) + Number(available.size > 0)
+      if (mentionCost > remaining) continue
+      candidates[mention.id] = entry
+      available.add(mention.id)
+      remaining -= mentionCost
+    }
+  }
+  payload.truncated = visible.size !== segments.length || available.size !== missing.length
+  return { payload, visible, available }
 }
 
-export async function textReport(text: string, question: string | null, choose: Choose, previousQuestions: string[] = []) {
-  if (!text.trim() || text.length > TEXT_LIMIT || text.includes('\0')) throw new ReportError('text', 'Введите от 1 до 12 000 символов.')
-  const raw = await choose(
-    'Извлеки данные из всего отчёта. Верни {"quotes":["полное предложение дословно"],"observations":[{"quote":"полное предложение дословно","metric":"название показателя из цитаты","value":10,"unit":"единица из цитаты или пустая строка","category":"категория из цитаты или пустая строка","period":"период из цитаты или пустая строка"}]}. '
-    + 'quotes: одно или два главных предложения. observations: до 20 наблюдений, только предложения с ровно одним числовым значением, остальные пропусти. Все строки копируй из цитаты, сохраняя отрицания, планы и даты. Не извлекай номера, даты или идентификаторы как показатели. Не сокращай предложения. Если данных нет, observations пуст.',
-    { text })
-  const parsed = z.object({ quotes: z.array(z.string().trim().min(1)).max(2), observations: z.array(observationSchema).max(20).default([]) }).safeParse(raw)
-  if (!parsed.success) throw invalid()
-  const items = verify(text, parsed.data.quotes, parsed.data.observations)
-  if (question) {
-    const reply = await choose(
-      'Ответь только по исходному тексту. Верни {"quotes":["полное предложение дословно"]} (до 2) или {"quotes":[]} если сведений нет. '
-      + 'Для числового расчёта выбери {"op":"sum|avg|min|max","observationIds":["ID"]}. Выбери ВСЕ относящиеся к вопросу наблюдения. '
-      + 'Расчёт допустим только для actual с одинаковыми metric, unit, period и разными category, без пересечения групп. Планы и прогнозы можно цитировать с сохранением контекста. Причинный вывод требует прямого утверждения в тексте.',
-      { text, question, previousQuestions, observations: items })
-    const calculation = z.object({op:z.enum(['sum','avg','min','max']),observationIds:z.array(z.string()).min(1).max(20)}).strict().safeParse(reply)
-    if (calculation.success) {
-      const selected = calculation.data.observationIds.map(id => items.find(i => i.id === id))
-      if (selected.some(i => !i) || new Set(calculation.data.observationIds).size !== selected.length) throw invalid()
-      const valid = selected as Observation[]
-      if (!comparable(valid)) return { text: 'Уточните показатель и период. Наблюдения нельзя надёжно объединить.', basis: null }
-      const values = valid.map(i => i.value)
-      const sum = values.reduce((a,b) => a+b, 0)
-      const op = calculation.data.op
-      const value = op === 'sum' ? sum : op === 'avg' ? sum / values.length : op === 'min' ? Math.min(...values) : Math.max(...values)
-      if (!Number.isSafeInteger(Math.trunc(value))) throw invalid()
-      return {text: ({sum:'Сумма',avg:'Среднее',min:'Минимум',max:'Максимум'})[op] + ' — ' + format(value) + (valid[0].unit ? ' ' + valid[0].unit : '') + '.',
-        basis: valid.map(i => i.quote).join('\n') + '\nРасчёт: ' + op + ' (' + values.map(format).join(', ') + ').'}
+function selectedQuotes(ids: string[], segments: Segment[], visible: Set<string>) {
+  const lookup = new Map(segments.map(segment => [segment.id, segment.text]))
+  return [...new Set(ids)].flatMap(id => visible.has(id) && lookup.has(id) ? [{ id, text: lookup.get(id)! }] : [])
+}
+
+const EXTRACT_PROMPT = [
+  'source — исходные фрагменты sN в порядке индексов. mentions[nN] = [фрагмент, дословное число, позиция в фрагменте].',
+  'Извлеки до ' + MAX_OBSERVATIONS + ' наблюдений, по одному на ID числа. Элемент: {"id":"n0","metric":"фраза из той же части фрагмента","unit":"единица","category":"категория","period":"период","semantics":"amount|ratio|average|stock|cumulative|identifier|unknown","modality":"actual|plan|forecast|approximate|negated|comparison|conditional|unknown"}.',
+  'Копируй показатель, единицу, категорию и период из части фрагмента вокруг числа. Формулируй metric как точную непрерывную цитату без единицы: в «обработано 20 заказов» metric:«обработано», unit:«заказов». Категория — группа, например подразделение. Поля без точного основания пропускай. Даты и коды не являются показателями. Не выдавай план, прогноз, приблизительное число, отрицание или изменение за фактический объём.',
+  'Для параллельной конструкции с пропущенными показателем и единицей («в понедельник обработано 1200 отправлений, во вторник — 1500») укажи inheritFrom с ID предыдущего числа того же фрагмента и явно укажи новый период. Для «из которых / из них / в том числе» укажи subsetOf с ID ближайшего предыдущего целого. Показатель подгруппы извлеки из её части фрагмента, отсутствующие единицу и период опусти.',
+].join('\n')
+
+const REPLY_PROMPT = [
+  'Верни один JSON-объект с полем kind на верхнем уровне. Ответь по текущему отчёту и последнему вопросу. previousQuestions и referent помогают понять уточнение. observations во входе — подтверждённые наблюдения. Дополняй их только при необходимости и только новыми ID из mentions.',
+  'Верни {"kind":"quote","quoteIds":["s0"]} для прямого ответа цитатой (до двух фрагментов). Цитируй полный контекст, включая отрицания и планы. Причина допустима только при прямом утверждении.',
+  'Для расчёта используй только числовые ID nN, поле segmentId и ключи sN служат только для цитат. План: {"kind":"aggregate","op":"sum|avg|min|max","anchorId":"n0","scope":"period|category|report"} для одного периода, одной категории или полного отчёта. Для нескольких категорий одного периода используй scope:period. periodIds нужны только для нескольких разных периодов: {"kind":"aggregate","op":"sum","anchorId":"n0","scope":"periods","periodIds":["n0","n1"]}, по одному ID на запрошенный период. Учитывай весь перечисленный охват.',
+  'Для доли явно названной подгруппы используй {"kind":"share","partId":"n2"}, где n2 — ID количества этой подгруппы. Для сравнимой пары: {"kind":"compare","op":"difference|change","baseId":"n0","currentId":"n1"}. Не суммируй ставки, средние и остатки. Не вычисляй среднее от средних.',
+  'Если вопрос допускает разные трактовки, верни {"kind":"clarify"}. Если сведения есть, но надёжный расчёт недоступен, верни {"kind":"unsupported"}. Если основания в отчёте нет, верни {"kind":"no_information"}. Добавляй массив observations на верхнем уровне только для новых наблюдений, нужных для ответа.',
+].join('\n')
+
+function resultWithBasis(status: TextReply['status'], text: string, items: Observation[], formula: string): TextReply {
+  const quotes = [...new Set(items.map(item => item.segment.text))]
+  return {
+    status, text, basis: [...quotes, 'Расчёт: ' + formula].join('\n'),
+    referent: { segmentIds: [...new Set(items.map(item => item.segment.id))].slice(0, 2), observationIds: items.map(item => item.id) },
+  }
+}
+
+const key = (value: string) => value.toLowerCase().replace(/\s+/g, ' ').trim()
+const periodKey = (value: string) => key(value).replace(/^(?:в|во|за|на)\s+/, '')
+function sameMeasure(left: Observation, right: Observation) {
+  return left.semantics === right.semantics && key(left.metric) === key(right.metric) && key(left.unit) === key(right.unit)
+}
+
+function distinctGroups(items: Observation[]) {
+  const categories = new Set(items.map(item => periodKey(item.category)))
+  const periods = new Set(items.map(item => periodKey(item.period)))
+  return items.length < 2 || (periods.size === 1 && categories.size === items.length && !categories.has(''))
+    || (categories.size === 1 && periods.size === items.length && !periods.has(''))
+}
+
+function nonoverlappingPeriods(items: Observation[]) {
+  const periods = [...new Set(items.map(item => periodKey(item.period)))]
+  if (periods.length < 2) return true
+  const calendar = periods.map(value => {
+    const iso = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value)
+    const russian = /^(\d{1,2})\.(\d{1,2})\.(\d{4})$/.exec(value)
+    return iso ? iso.slice(1).map(Number).join('-') : russian ? russian.slice(1).reverse().map(Number).join('-') : ''
+  })
+  if (calendar.every(Boolean)) return new Set(calendar).size === periods.length
+  const months = periods.map(value => /^(январ|феврал|март|апрел|ма|июн|июл|август|сентябр|октябр|ноябр|декабр)(?:ь|я|а|е|й|ю|у)?(?:\s+(\d{4}))?$/.exec(value))
+  if (months.every(month => month !== null)) {
+    const withYear = months.every(month => Boolean(month[2]))
+    if (!withYear && months.some(month => month[2])) return false
+    return new Set(months.map(month => month[1] + (month[2] ?? ''))).size === periods.length
+  }
+  const weekdays = /^(понедельник|вторник|сред[ау]|четверг|пятниц[ау]|суббот[ау]|воскресенье)$/
+  return periods.every(value => weekdays.test(value)) && new Set(periods.map(value => value.replace(/у$/, 'а'))).size === periods.length
+}
+
+function calculateText(plan: Calculation, items: Observation[], complete: boolean, question: string): TextReply {
+  const lookup = new Map(items.map(item => [item.id, item]))
+  const selected = (id: string) => lookup.get(id)
+  if (plan.kind === 'share') {
+    const part = selected(plan.partId)
+    const parent = part?.subsetOf ? selected(part.subsetOf) : undefined
+    if (!part || !parent || part.modality !== 'actual' || parent.modality !== 'actual' || parent.value <= 0
+        || part.value < 0 || part.value > parent.value) return unsupported
+    const value = part.value / parent.value * 100
+    return resultWithBasis('answer', 'Доля — ' + format(value) + '%.', [parent, part],
+      format(part.value) + ' / ' + format(parent.value) + ' × 100%.')
+  }
+  if (plan.kind === 'compare') {
+    const base = selected(plan.baseId)
+    const current = selected(plan.currentId)
+    if (!base || !current || base.modality !== 'actual' || current.modality !== 'actual' || base.scope !== current.scope
+        || base.semantics === 'unknown' || !sameMeasure(base, current) || !distinctGroups([base, current]) || !nonoverlappingPeriods([base, current])
+        || (plan.op === 'change' && base.value <= 0)) return unsupported
+    const delta = current.value - base.value
+    const change = plan.op === 'change'
+    const value = change ? delta / base.value * 100 : delta
+    if (!Number.isSafeInteger(Math.trunc(value))) return unsupported
+    const unit = change ? '%' : current.unit === '%' ? ' п. п.' : current.unit ? ' ' + current.unit : ''
+    const difference = format(current.value) + ' − ' + format(base.value)
+    return resultWithBasis('answer', (change ? 'Изменение' : 'Разность') + ' — ' + format(value) + unit + '.', [base, current],
+      change ? '(' + difference + ') / ' + format(base.value) + ' × 100%.' : difference + '.')
+  }
+  const anchor = selected(plan.anchorId)
+  if (!anchor || anchor.modality !== 'actual' || anchor.semantics === 'unknown' || anchor.scope !== 'detail'
+      || ((plan.op === 'sum' || plan.op === 'avg') && (anchor.semantics !== 'amount' || !anchor.unit))) return unsupported
+  const listedItems = (plan.periodIds ?? []).map(selected)
+  const listed = new Set(listedItems.map(item => periodKey(item?.period ?? '')))
+  const named = new Set(items.flatMap(item => {
+    const period = periodKey(item.period)
+    return period && anchored(question, 0, question.length, period) ? [period] : []
+  }))
+  const categories = new Set(items.flatMap(item => {
+    const category = periodKey(item.category)
+    return category && anchored(question, 0, question.length, category) ? [category] : []
+  }))
+  const sameNamedPeriod = listed.size === 1 && named.size === 1 && named.has(periodKey(anchor.period))
+    && categories.size >= 2 && listedItems.every(item => item && categories.has(periodKey(item.category)))
+  if ((plan.scope === 'periods' && listed.size < 2 && !sameNamedPeriod)
+    || (listed.size && (listed.has('') || !listed.has(periodKey(anchor.period))))) return unsupported
+  const range = /(?:^|\s)с\s+\S+\s+(?:до|по)\s/i.test(question)
+  const periods = !range && named.size ? named : listed
+  const inScope = (item: Observation) => key(item.metric) === key(anchor.metric) && item.scope !== 'part'
+    && (periods.size ? periods.has(periodKey(item.period)) : plan.scope !== 'period' || periodKey(anchor.period) === periodKey(item.period))
+    && (categories.size ? categories.has(periodKey(item.category)) : plan.scope !== 'category' || periodKey(anchor.category) === periodKey(item.category))
+  const group = items.filter(item => inScope(item) && item.modality === 'actual')
+  if (!group.length || (periods.size && [...periods].some(period => !group.some(item => periodKey(item.period) === period)))
+      || (categories.size && [...categories].some(category => !group.some(item => periodKey(item.category) === category)))
+      || group.some(item => item.scope === 'total' || !sameMeasure(item, anchor))
+      || !distinctGroups(group) || !nonoverlappingPeriods(group)) return unsupported
+  const uncertain = items.some(item => inScope(item) && ['approximate', 'conditional', 'unknown'].includes(item.modality))
+  const values = group.map(item => item.value)
+  const total = values.reduce((sum, value) => sum + value, 0)
+  const op = plan.op
+  const value = op === 'sum' ? total : op === 'avg' ? total / values.length : op === 'min' ? Math.min(...values) : Math.max(...values)
+  if (!Number.isSafeInteger(Math.trunc(value))) return unsupported
+  const caption = ({ sum: 'Сумма', avg: 'Среднее', min: 'Минимум', max: 'Максимум' })[op]
+  const suffix = anchor.unit ? (anchor.unit === '%' ? '%' : ' ' + anchor.unit) : ''
+  const full = complete && !uncertain
+  return resultWithBasis(full ? 'answer' : 'limited',
+    (full ? caption : 'По подтверждённым наблюдениям ' + caption.toLowerCase()) + ' — ' + format(value) + suffix + '.',
+    group, op + ' (' + values.map(format).join(', ') + ').')
+}
+
+function buildChart(items: Observation[]): Series | null {
+  const groups = new Map<string, Observation[]>()
+  for (const item of items) {
+    if (item.modality !== 'actual' || item.semantics === 'unknown' || !item.unit || item.scope !== 'detail') continue
+    const group = JSON.stringify([key(item.metric), key(item.unit), item.semantics])
+    groups.set(group, [...(groups.get(group) ?? []), item])
+  }
+  for (const group of groups.values()) {
+    if (group.length < 2 || !distinctGroups(group)) continue
+    const time = new Set(group.map(item => periodKey(item.period))).size > 1
+    return {
+      id: 'observations', title: group[0].metric, unit: group[0].unit, dimension: time ? 'Период' : 'Категория',
+      basis: 'Значения взяты из дословных фрагментов отчёта.',
+      points: group.map(item => ({ label: time ? item.period : item.category, value: item.value, basis: item.segment.text })),
     }
-    const quoted = z.object({quotes:z.array(z.string().min(1)).max(2)}).strict().safeParse(reply)
-    if (!quoted.success) throw invalid()
-    verify(text, quoted.data.quotes, [])
-    const narrative = quoted.data.quotes.join(' ')
-    return { text: narrative || NO_INFORMATION, basis: narrative || null }
   }
-  const narrative = parsed.data.quotes.join(' ')
-  if (!narrative) throw new ReportError('empty', 'Не найдено подтверждённых наблюдений.', 422)
-  const actual = items.filter(i => i.status === 'actual')
-  let chart: Series | null = null
-  if (actual.length >= 2 && actual.length <= 12 && comparable(actual)) {
-    chart = { id: 'observations', title: actual[0].metric + (actual[0].unit ? ', ' + actual[0].unit : ''),
-      points: actual.map(i => ({ label: i.category, value: i.value })) }
+  return null
+}
+
+export function textReport(text: string, question: null, choose: Choose, previousQuestions?: string[], options?: TextOptions): Promise<TextDashboard>
+export function textReport(text: string, question: string, choose: Choose, previousQuestions?: string[], options?: TextOptions): Promise<TextReply>
+export function textReport(text: string, question: string | null, choose: Choose, previousQuestions?: string[], options?: TextOptions): Promise<TextDashboard | TextReply>
+export async function textReport(
+  text: string, question: string | null, choose: Choose, previousQuestions: string[] = [], options: TextOptions = {},
+): Promise<TextDashboard | TextReply> {
+  if (!text.trim() || text.length > TEXT_LIMIT || text.includes('\0')) throw new ReportError('text', 'Введите от 1 до 12 000 символов.')
+  const segments = sourceSegments(text)
+  const mentions = numberMentions(segments)
+  const context = question ? options.context : undefined
+  const cached = context ? observationsFrom(text, mentions, context) : undefined
+  const input = packSource(segments, mentions, question, previousQuestions, cached, context?.complete ?? false, options.referent)
+  if (question) {
+    const raw = await choose((input.available.size || !cached ? EXTRACT_PROMPT + '\n' : '') + REPLY_PROMPT, input.payload)
+    const parsed = readReply(raw)
+    if (!parsed.success) throw invalid()
+    const choice = parsed.data.reply
+    if (choice.kind === 'quote') {
+      const cited = selectedQuotes(choice.quoteIds, segments, input.visible)
+      if (!cited.length) throw invalid()
+      const narrative = cited.map(quote => quote.text).join(' ')
+      return { status: 'answer', text: narrative, basis: narrative, referent: { segmentIds: cited.map(quote => quote.id), observationIds: [] } }
+    }
+    if (choice.kind === 'clarify') return { status: 'clarify', text: 'Уточните показатель, категорию или период.', basis: null }
+    if (choice.kind === 'unsupported') return unsupported
+    if (choice.kind === 'no_information') return input.payload.truncated ? limited : { status: 'no_information', text: NO_INFORMATION, basis: null }
+    const resolved = context?.complete ? context : verifiedContext(text, parsed.data.observations, mentions, input.available, !input.payload.truncated, context)
+    const items = observationsFrom(text, mentions, resolved)
+    const ids = choice.kind === 'aggregate' ? [choice.anchorId, ...(choice.periodIds ?? [])]
+      : choice.kind === 'share' ? [choice.partId] : [choice.baseId, choice.currentId]
+    if (ids.some(id => !input.available.has(id) && !cached?.some(item => item.id === id))) throw invalid()
+    return calculateText(choice, items, resolved.complete, question)
   }
-  const warnings = ['Числовые наблюдения извлечены только из однозначных предложений с одним значением. Для ответа на вопрос доступен весь исходный текст.']
-  if (!chart) warnings.push('Для графика недостаточно сопоставимых числовых наблюдений. Планы, прогнозы и приблизительные значения сохранены в цитатах.')
-  return { title: 'Главное из отчёта', narrative, facts: [{basis: narrative}], chart, rows: 0,
-    observations: items, warnings }
+  const parsed = extraction.safeParse(await choose(EXTRACT_PROMPT + '\nВерни {"quoteIds":["s0"],"observations":[]} с одним или двумя самыми содержательными фрагментами и наблюдениями.', input.payload))
+  if (!parsed.success) throw invalid()
+  const textContext = verifiedContext(text, parsed.data.observations, mentions, input.available, !input.payload.truncated)
+  const items = observationsFrom(text, mentions, textContext)
+  const cited = selectedQuotes(parsed.data.quoteIds, segments, input.visible)
+  const narrative = cited.map(quote => quote.text).join(' ') || items[0]?.segment.text
+  if (!narrative) {
+    if (parsed.data.quoteIds.length || parsed.data.observations.length || input.payload.truncated) throw invalid()
+    throw new ReportError('empty', 'Не найдено подтверждённых наблюдений.', 422)
+  }
+  const chart = buildChart(items)
+  const warnings = []
+  if (!textContext.complete) warnings.push('Часть числовых упоминаний не удалось однозначно связать с показателями. Для ответа доступны дословные фрагменты.')
+  if (!chart) warnings.push('Для графика недостаточно сопоставимых фактических наблюдений.')
+  return { title: 'Главное из отчёта', narrative, facts: [{ basis: narrative }], chart, rows: 0, textContext, warnings }
 }
