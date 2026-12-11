@@ -7,10 +7,12 @@
     "build": "next build --webpack",
     "start": "next start",
     "test": "vitest run",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test:e2e": "playwright test"
   },
   "dependencies": {
     "csv-parse": "^7.0.3",
+    "fast-xml-parser": "^5.12.1",
     "next": "16.5.1",
     "react": "^19.2.0",
     "react-dom": "^19.2.0",
@@ -20,11 +22,13 @@
     "zod": "^4.1.0"
   },
   "devDependencies": {
+    "@playwright/test": "^1.66.0",
     "@tailwindcss/postcss": "^4.1.0",
     "@types/node": "^22.0.0",
     "@types/react": "^19.2.0",
     "@types/react-dom": "^19.2.0",
     "@types/yauzl": "^3.4.0",
+    "fflate": "^0.8.4",
     "tailwindcss": "^4.1.0",
     "typescript": "~5.9.3",
     "vitest": "^5.1.2"

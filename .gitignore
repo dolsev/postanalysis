@@ -8,6 +8,8 @@ node_modules/
 /out/
 /build
 /dist
+/test-results/
+/playwright-report/
 # Логи и системные файлы
 npm-debug.log*
 yarn-debug.log*

@@ -1,44 +1,42 @@
 import { z } from 'zod'
-import { Dashboard, format, NO_INFORMATION, Profile, ReportError } from './contracts'
+import { Dashboard, format, formatRows, NO_INFORMATION, Profile, ReportError } from './contracts'
 import type { Choose } from './provider'
+import { calculate, calculationSchema } from './calculation'
 
 const invalid = () => new ReportError('model_output', 'AI выбрал основание, которое не удалось проверить.', 502)
 const evidence = (p: Profile) => p.facts.map(({ id, label, value }) => ({ id, label, value }))
 
 export async function analyze(p: Profile, choose: Choose): Promise<Dashboard> {
-  const raw = await choose('Выбери главный показатель и подходящий столбчатый график. Предпочитай содержательный показатель числу строк. Верни {"factId":"ID","chartId":"ID"} или chartId:null.', { facts: evidence(p), charts: p.series.map(({id,title}) => ({id,title})) })
+  const raw = await choose('Выбери главный показатель из facts и подходящий столбчатый график из charts. Копируй ID точно. Предпочитай содержательный показатель числу строк. Если charts пуст, chartId обязательно null. Верни {"factId":"ID","chartId":"ID"} или {"factId":"ID","chartId":null}.', { facts: evidence(p).slice(0, 30), charts: p.series.slice(0, 12).map(({id,title}) => ({id,title})) })
   const pick = z.object({ factId: z.string(), chartId: z.string().nullable() }).safeParse(raw)
   if (!pick.success) throw invalid()
   const main = p.facts.find(f => f.id === pick.data.factId)
   const chart = p.series.find(s => s.id === pick.data.chartId) ?? null
   if (!main || (pick.data.chartId !== null && !chart)) throw invalid()
   return { title: main.label + ' — ' + format(main.value), narrative: main.column
-    ? 'По столбцу «' + main.column + '» суммарное значение составляет ' + format(main.value) + '. В отчёте ' + format(p.rows) + ' строк данных.'
-    : 'В таблице ' + format(p.rows) + ' строк данных. Подсчёт включает все непустые записи после заголовка.',
-    facts: [main], chart, rows: p.rows }
+    ? 'По столбцу «' + main.column + '» суммарное значение составляет ' + format(main.value) + '. В отчёте ' + formatRows(p.rows) + ' данных.'
+    : 'В таблице ' + formatRows(p.rows) + ' данных. Подсчёт включает все непустые записи после заголовка.',
+    facts: [main], chart, rows: p.rows, warnings: p.warnings }
 }
 
-export async function answer(p: Profile, question: string, choose: Choose) {
+export async function answer(p: Profile, question: string, choose: Choose, previousQuestions: string[] = []) {
   const groups = p.series.flatMap(s=>s.points.map((pt,i)=>({
     id:s.id+'-group-'+i, label:s.title+' · '+pt.label,value:pt.value,basis:'Сумма по всем строкам группы «'+pt.label+'».'
   })))
   const chatFacts = [...p.facts,...groups]
-  const raw = await choose('Выбери факт, полностью отвечающий на вопрос (показатель, операция и охват должны совпадать). Факты sum — суммы по всей таблице. Если вопрос относится к известной категории, обязательно выбери вычисление с точным значением фильтра. Для расчёта верни {"op":"sum|avg|min|max|count","column":"заголовок","filter":null} либо filter в виде {"column":"заголовок","value":"точное значение"}. Для причин или недостающих сведений верни {"factId":null}. Иначе верни {"factId":"ID"}.', { question, headers:p.headers, categories:p.series.map(s=>({title:s.title,labels:s.points.map(pt=>pt.label)})), facts: chatFacts.map(({id,label,value})=>({id,label,value})) })
-  const plan = z.object({op:z.enum(['sum','avg','min','max','count']),column:z.string(),filter:z.object({column:z.string(),value:z.string()}).nullable()}).safeParse(raw)
-  if (plan.success) {
-    const {op,column,filter} = plan.data
-    const index = p.headers.indexOf(column)
-    const group = filter ? p.headers.indexOf(filter.column) : -1
-    if (index < 0 || (filter && group < 0)) throw invalid()
-    const rows = p.records.filter(r => !filter || r[group] === filter.value)
-    if (!rows.length || (op !== 'count' && !p.facts.some(f=>f.column===column))) return {text:NO_INFORMATION,basis:null}
-    const values = rows.map(r=>r[index]).filter(Boolean).map(v=>Number(v.replace(/\s/g,'').replace(',','.')))
-    if (op !== 'count' && !values.length) return {text:NO_INFORMATION,basis:null}
-    const sum = values.reduce((a,b)=>a+b,0)
-    const value = op==='count'?rows.length:op==='sum'?sum:op==='avg'?sum/values.length:op==='min'?values.reduce((a,b)=>Math.min(a,b)):values.reduce((a,b)=>Math.max(a,b))
-    const label = {count:'Число строк',sum:'Сумма',avg:'Среднее',min:'Минимум',max:'Максимум'}[op]
-    return {text:label+' — '+format(value)+'.',basis:column+(filter?' · '+filter.column+' = '+filter.value:'')+' · строк: '+rows.length}
-  }
+  const raw = await choose(`Составь план расчёта по вопросу. Копируй имена столбцов из columns.
+Доступны sum, avg, min, max, count. Формат {"op":"sum","column":"точное имя","filters":[{"column":"имя","op":"eq","value":"значение"}]}.
+Фильтры AND: eq, ne, gt, gte, lt, lte. До 4 фильтров. Сравнение дат только ISO YYYY-MM-DD. Для сравнения категорий добавь groupBy с точным именем столбца.
+Для доли суммы используй op:share, filters для числителя, baselineFilters для знаменателя (пустой массив означает весь отчёт).
+Для процентного изменения используй op:change, filters для текущего периода, baselineFilters для предыдущего. Не выбирай базу сам, если период неоднозначен.
+Числа рассчитывает сервер по всем строкам. Для причин, неизвестных сведений или неподдерживаемой операции верни {"factId":null}.
+Для неоднозначного вопроса верни {"clarify":true}. Либо выбери полностью соответствующий факт {"factId":"ID"}. Не подменяй среднее суммой и не игнорируй период, единицы и фильтры.`, {
+    question, previousQuestions, columns: p.columns, facts: chatFacts.slice(0, 30).map(({id,label,value}) => ({id,label,value})), warnings: p.warnings,
+  })
+  if (z.object({ clarify: z.literal(true) }).strict().safeParse(raw).success)
+    return { text: 'Уточните показатель, категорию и период, которые нужно сравнить.', basis: null }
+  const plan = calculationSchema.safeParse(raw)
+  if (plan.success) return calculate(p, plan.data)
   const pick = z.object({ factId: z.string().nullable() }).safeParse(raw)
   if (!pick.success) throw invalid()
   if (pick.data.factId === null) return { text: NO_INFORMATION, basis: null }

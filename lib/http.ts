@@ -1,5 +1,6 @@
 import { analyze, answer } from './analysis'
-import { BODY_LIMIT, FILE_LIMIT, QUESTION_LIMIT, ReportError } from './contracts'
+import { BODY_LIMIT, FILE_LIMIT, HISTORY_LIMIT, QUESTION_LIMIT, TEXT_LIMIT, ReportError } from './contracts'
+import { z } from 'zod'
 import { workbook } from './workbook'
 import { textReport } from './text'
 import { profileCSV, profileTable } from './profile'
@@ -38,26 +39,39 @@ export async function handle(req: Request, action: 'analyze' | 'chat', choose: C
     const form = await readForm(req)
     const source = form.get('file')
     if (!source || typeof source === 'string' || !/\.(csv|xlsx|txt)$/i.test(source.name))
-      throw new ReportError('format', 'Выберите файл формата CSV.', 415)
+      throw new ReportError('format', 'Выберите CSV, XLSX или вставьте текст.', 415)
     size = source.size
     if (size > FILE_LIMIT) throw new ReportError('size', 'Размер файла превышает 1 МБ.', 413)
     const q = form.get('question')
     if (action === 'chat' && (typeof q !== 'string' || !q.trim() || q.length > QUESTION_LIMIT))
       throw new ReportError('question', 'Введите вопрос длиной до 500 символов.')
+    let history: string[] = []
+    if (form.has('history')) {
+      try {
+        history = z.array(z.string().min(1).max(QUESTION_LIMIT)).max(HISTORY_LIMIT).parse(JSON.parse(String(form.get('history'))))
+      } catch { throw new ReportError('history', 'История вопросов превышает допустимый размер или повреждена.') }
+    }
     const before = performance.now()
     const bytes = Buffer.from(await source.arrayBuffer())
-    if (/\.txt$/i.test(source.name)) return Response.json(await textReport(bytes.toString('utf8'),action==='chat'?String(q):null,choose),{headers})
+    if (/\.txt$/i.test(source.name)) {
+      let text: string
+      try { text = new TextDecoder('utf-8', { fatal: true }).decode(bytes) }
+      catch { throw new ReportError('encoding', 'Сохраните текст в кодировке UTF-8.') }
+      if (text.length > TEXT_LIMIT) throw new ReportError('text', 'Введите до 12 000 символов.', 413)
+      return Response.json(await textReport(text, action === 'chat' ? String(q) : null, choose, history), { headers })
+    }
     let profile
     if (/\.xlsx$/i.test(source.name)) {
-      const book = await workbook(bytes)
       const sheet = form.get('sheet')
-      if (!sheet && action === 'analyze') return Response.json({sheets:book.map(s=>s.sheet)},{headers})
-      const selected = book.find(s=>s.sheet===sheet)
-      if (!selected) throw new ReportError('sheet','Выберите лист книги.')
-      profile = profileTable(selected.data.map(row=>Array.from(row,v=>v instanceof Date?v.toISOString().slice(0,10):String(v??''))))
+      if (sheet !== null && (typeof sheet !== 'string' || !sheet)) throw new ReportError('sheet', 'Выберите лист книги.')
+      if (!sheet && action === 'chat') throw new ReportError('sheet', 'Выберите лист книги.')
+      const book = await workbook(bytes, sheet ?? undefined)
+      if (!book.data) return Response.json({ sheets: book.sheets }, { headers })
+      profile = profileTable(book.data)
+      profile.warnings.push(...book.warnings)
     } else profile = profileCSV(bytes)
     parseMs = Math.round(performance.now() - before)
-    const result = action === 'analyze' ? await analyze(profile, choose) : await answer(profile, String(q).trim(), choose)
+    const result = action === 'analyze' ? await analyze(profile, choose) : await answer(profile, String(q).trim(), choose, history)
     return Response.json(result, { headers })
   } catch (error) {
     const e = error instanceof ReportError ? error : new ReportError('internal', 'Не удалось обработать запрос.', 500)
