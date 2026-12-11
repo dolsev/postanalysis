@@ -3,6 +3,7 @@ import { test, expect } from '@playwright/test'
 test('живой XLSX и чат в браузере', async ({page}) => {
   test.skip(process.env.LIVE_BROWSER !== '1', 'Явный запуск с расходом облачной квоты')
   await page.goto('/')
+  await expect(page.locator('input[type=file]')).toBeEnabled()
   await page.locator('input[type=file]').setInputFiles('public/demo/regions.xlsx')
   await page.getByLabel('Лист книги').selectOption('Север')
   await expect(page.getByRole('heading', { name:'Количество — 4' })).toBeVisible({timeout:40000})

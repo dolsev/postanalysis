@@ -77,11 +77,6 @@ export function profileTable([headers = [], ...input]: string[][], sourceLines?:
   })
   const facts: Fact[] = [{ id: 'rows', label: 'Строк в отчёте', value: rows.length, basis: 'Все непустые записи после заголовка. Повторяющиеся записи сохранены.' }]
   const series: Series[] = []
-  const category = headers.findIndex((h, i) => {
-    if (/код|номер|телефон|артикул|\bid\b/i.test(h)) return false
-    const values = rows.map(r => r[i])
-    return values.every(v => v && v.length <= 100 && /\p{L}/u.test(v)) && new Set(values).size <= 12
-  })
   for (const [i, h] of headers.entries()) {
     // Unknown numeric semantics are left out of sums. Rates and subtotals need a distinct denominator.
     if (!columns[i].additive || !hasSingleMeasure(headers, rows)) continue
@@ -92,10 +87,38 @@ export function profileTable([headers = [], ...input]: string[][], sourceLines?:
     const total = nums.reduce((a, b) => a + b, 0)
     if (!Number.isFinite(total) || Math.abs(total) > Number.MAX_SAFE_INTEGER) continue
     facts.push({ id: 'sum-' + i, label: h, value: total, column: h, basis: 'Сумма по столбцу «' + h + '». Числовых записей: ' + format(nums.length) + ' из ' + format(rows.length) + '. Пропуски исключены.' })
-    if (category < 0 || category === i) continue
-    const groups = new Map<string, number>()
-    present.forEach((r, j) => groups.set(r[category], (groups.get(r[category]) ?? 0) + nums[j]))
-    if (groups.size > 1) series.push({ id: 'bar-' + i, title: h + ' по группам «' + headers[category] + '»', points: Array.from(groups, ([label, value]) => ({label, value})) })
+    for (const [dimension, column] of columns.entries()) {
+      if (!['category', 'date'].includes(column.kind)) continue
+      if (present.some(row => !row[dimension] || row[dimension].length > 240)) continue
+      const isTime = column.kind === 'date'
+      const distinct = new Set(present.map(row => row[dimension])).size
+      const monthly = isTime && distinct > 31
+      const groups = new Map<string, number>()
+      present.forEach((row, j) => {
+        const label = monthly ? row[dimension].slice(0, 7) : row[dimension]
+        groups.set(label, (groups.get(label) ?? 0) + nums[j])
+      })
+      if (groups.size < 2 || groups.size > (isTime ? 120 : 12)) continue
+      const points = Array.from(groups, ([label, value]) => ({label, value}))
+      if (points.some(point => !Number.isFinite(point.value) || Math.abs(point.value) > Number.MAX_SAFE_INTEGER)) continue
+      if (isTime) points.sort((a, b) => a.label.localeCompare(b.label))
+      const allowedTypes: NonNullable<Series['allowedTypes']> = isTime ? ['line'] : ['bar']
+      if (!isTime && groups.size <= 6 && nums.every(n => n >= 0) && total > 0 && present.length === rows.length)
+        allowedTypes.push('donut', 'pie')
+      const firstCategory = !isTime && !series.some(s => s.id === 'bar-' + i)
+      series.push({
+        id: firstCategory ? 'bar-' + i : 'series-' + i + '-' + dimension,
+        title: h + (isTime ? (monthly ? ' по месяцам' : ' по датам') : ' · ' + column.name),
+        dimension: column.name,
+        unit: h.includes(',') ? h.slice(h.indexOf(',') + 1).trim() : h,
+        allowedTypes,
+        denominator: allowedTypes.includes('donut') ? total : undefined,
+        basis: 'Сумма по столбцу «' + h + '», группировка по «' + column.name + '»' + (monthly ? ' с объединением дат по месяцам' : '')
+          + '. Учтено ' + present.length + ' из ' + rows.length + ' строк. Каждая запись входит ровно в одну группу.'
+          + (present.length < rows.length ? ' Строки с пропусками числового значения исключены.' : ''),
+        points,
+      })
+    }
   }
   return { rows: rows.length, facts, series, headers, records: rows, rowNumbers: entries.map(e => e.number), columns,
     warnings: totals ? ['Обнаружены итоговые строки. Суммы отключены, чтобы избежать двойного подсчёта.'] : [] }

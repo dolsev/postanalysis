@@ -1,0 +1,28 @@
+import { test, expect } from '@playwright/test'
+
+test('публичные графики и чат на мобильном экране', async ({page}) => {
+  test.skip(process.env.LIVE_BROWSER !== '1', 'Явный запуск с расходом облачной квоты')
+  const errors: string[] = []
+  page.on('pageerror',error=>errors.push(error.message))
+  await page.setViewportSize({width:390,height:844})
+  await page.goto('/')
+  await expect(page.locator('input[type=file]')).toBeEnabled()
+  await expect(page.getByRole('link',{name:/^Скачать /})).toHaveCount(5)
+  await page.screenshot({path:'test-results/live-start-mobile.png',fullPage:true})
+  await page.getByRole('button',{name:'Открыть пример «Почтовая логистика»',exact:true}).click()
+  await expect(page.locator('.chart-card')).toHaveCount(3,{timeout:40000})
+  await expect(page.locator('.hero h1')).toContainText('1 000')
+  expect(await page.evaluate(()=>document.documentElement.scrollWidth)).toBeLessThanOrEqual(390)
+  await page.screenshot({path:'test-results/live-dashboard-mobile.png',fullPage:true})
+  await page.getByLabel('Ваш вопрос').fill('Сколько отправлений задержано?')
+  await page.getByRole('button',{name:'Спросить',exact:true}).click()
+  await expect(page.locator('article .answer')).toContainText('100',{timeout:40000})
+  await page.getByText('Основание ответа',{exact:true}).click()
+  await expect(page.locator('article details')).toHaveAttribute('open','')
+  await page.setViewportSize({width:1440,height:1000})
+  await expect(page.locator('.chart-card').first()).toBeVisible()
+  await page.screenshot({path:'test-results/live-dashboard-desktop.png',fullPage:true})
+  await page.getByRole('button',{name:'Заменить отчёт'}).click()
+  await page.screenshot({path:'test-results/live-start-desktop.png',fullPage:true})
+  expect(errors).toEqual([])
+})
