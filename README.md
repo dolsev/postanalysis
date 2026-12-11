@@ -8,6 +8,8 @@
 
 ![Стартовый экран локальной production-сборки](docs/start-screen.png)
 
+![Выбранный лист XLSX и ответ чата в публичном приложении](docs/workbook-screen.png)
+
 Установите Node.js 22 и npm. Выполните `npm ci`, скопируйте `.env.example` в `.env.local` и заполните серверные переменные. Запустите `npm run dev` и откройте http://localhost:3000. Для production используйте `npm run build` и `npm start`. Команды проверки — `npm test` и `npm run typecheck`.
 
 ## Облачное демо
