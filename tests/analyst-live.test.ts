@@ -3,13 +3,16 @@ import { join } from 'node:path'
 import { expect, it } from 'vitest'
 import { handle } from '../lib/http'
 import { cloudflare, type Choose } from '../lib/provider'
+import { ReportError } from '../lib/contracts'
+import { tableOperationSchema } from '../lib/calculation'
 import { workbook } from '../lib/workbook'
 
+type Check = { name:string; content:BlobPart; sheet?:string; calls:number; question?:string }
 const run = process.env.LIVE_ANALYST
 it.skipIf(run !== '1' && run !== 'small')('проверяет отчёты на реальной Gemma 4 26B', async () => {
   process.loadEnvFile('.env.local')
   const folder = process.env.ANALYST_ACCEPTANCE_DIR
-  const checks: { name: string; content: BlobPart; sheet?: string; calls: number; question?: string }[] = []
+  const checks: Check[] = []
   if (folder) {
     const workbookName = 'test_resource_imbalance.xlsx'
     const book = readFileSync(join(folder, workbookName))
@@ -36,9 +39,8 @@ it.skipIf(run !== '1' && run !== 'small')('проверяет отчёты на 
     checks.push({name:'lab.csv',content:csv,calls:2})
     checks.push({name:'lab.csv',content:csv,calls:1,question:'В какой день количество проб было максимальным?'})
   }
-  let reportContext: string | undefined
-  for (const {name, content, sheet, calls, question} of checks) {
-    if (process.env.ANALYST_ACCEPTANCE_FILE && process.env.ANALYST_ACCEPTANCE_FILE !== name) continue
+  const totals = {calls:0,inputTokens:0,outputTokens:0,estimatedNeurons:0}
+  async function send({name,content,sheet,question}: Check, reportContext?: string) {
     const form = new FormData()
     form.append('file', new Blob([content]), name)
     if (sheet) form.append('sheet', sheet)
@@ -49,27 +51,64 @@ it.skipIf(run !== '1' && run !== 'small')('проверяет отчёты на 
     let attempts = 0
     const outputs: unknown[] = []
     const adapter: Choose = async (instructions,data,options) => {
+      if (run === 'small' && (totals.calls >= 7 || totals.estimatedNeurons >= 420))
+        throw new ReportError('live_budget', 'Остановлена живая проверка по лимиту теста.', 503)
       attempts++
-      const output = await cloudflare(instructions,data,options)
+      totals.calls++
+      const output = await cloudflare(instructions,data,{...options,onUsage:usage => {
+        totals.inputTokens += usage.inputTokens
+        totals.outputTokens += usage.outputTokens
+        totals.estimatedNeurons += usage.estimatedNeurons
+        options?.onUsage?.(usage)
+      }})
       outputs.push(output)
       return output
     }
     const response = await handle(new Request('http://localhost/api', {method:'POST',body:form}), question ? 'chat' : 'analyze', adapter)
     const result = await response.json()
-    reportContext = result.reportContext
     // Print dashboard summaries only for the synthetic fixtures in this opt-in run.
     console.info(JSON.stringify({fixture:name, question:!!question, status:response.status, code:result.code, calls:attempts,
       hero:result.narrative, answer:result.text, chartCount:result.charts?.length, facts:result.facts?.map((fact: {value:number}) => fact.value)}))
     if (response.status !== 200 || process.env.LIVE_ANALYST_DIAGNOSTICS === '1') console.info(JSON.stringify({outputShapes:outputs.map(shape)}))
+    if (process.env.LIVE_ANALYST_DIAGNOSTICS === '1') console.info(JSON.stringify({planStructure:outputs.map(planStructure)}))
     expect.soft(response.status).toBe(200)
+    return {result,attempts,ok:response.ok}
+  }
+  const successes = new Map<string,{check:Check; context?:string}>()
+  let reportContext: string | undefined
+  for (const check of checks) {
+    const {name,sheet,calls,question} = check
+    if (process.env.ANALYST_ACCEPTANCE_FILE && process.env.ANALYST_ACCEPTANCE_FILE !== name) continue
+    const {result,attempts,ok} = await send(check, reportContext)
+    reportContext = result.reportContext
     if (calls === 1 && !question) expect.soft(attempts).toBeLessThanOrEqual(2)
     else expect.soft(attempts).toBe(calls)
     if (question) expect.soft(result.text ?? '').toContain('918')
     else {
       expect.soft(result.facts?.length ?? 0).toBeGreaterThan(0)
+      if (ok && result.facts?.length) successes.set(name,{check,context:reportContext})
       if (!sheet && name === 'lab.csv') expect.soft(result.narrative ?? '').toContain('918')
     }
   }
+  if (run === 'small' && (!process.env.ANALYST_ACCEPTANCE_FILE || process.env.ANALYST_ACCEPTANCE_FILE === 'water-network.csv')) {
+    const questions = [
+      ['water-network.csv','Какое максимальное значение доли потерь воды?','16%'],
+      ['test_margin_anomaly.csv','Какое максимальное значение маржи в отчёте?','70%'],
+      ['test_resource_imbalance.xlsx','Какова сумма затрат отдела Поддержка Legacy?','4 500 000'],
+    ]
+    const chosen = questions.find(([name]) => successes.has(name))
+    expect.soft(chosen).toBeDefined()
+    if (chosen) {
+      const [name,question,expected] = chosen
+      const report = successes.get(name)!
+      const {result,attempts} = await send({...report.check,calls:1,question},report.context)
+      expect.soft(attempts).toBe(1)
+      expect.soft(result.text ?? '').toContain(expected)
+      expect.soft(result.basis).toBeTruthy()
+    }
+    expect.soft(totals.estimatedNeurons).toBeLessThanOrEqual(500)
+  }
+  console.info(JSON.stringify({liveTotals:totals}))
 }, 180000)
 
 function shape(value: unknown): unknown {
@@ -77,4 +116,17 @@ function shape(value: unknown): unknown {
   if (value !== null && typeof value === 'object')
     return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, shape(item)]))
   return value === null ? null : typeof value
+}
+
+function planStructure(value: unknown) {
+  if (!value || typeof value !== 'object') return undefined
+  const id = (input: unknown) => typeof input === 'string' && /^c\d{1,2}$/.test(input) ? input : undefined
+  const key = (input: unknown) => input && typeof input === 'object' && 'plan' in input && Number.isInteger(input.plan) ? input.plan : undefined
+  const operations = 'plans' in value && Array.isArray(value.plans) ? value.plans.slice(0,8) : 'plan' in value ? [value.plan] : []
+  const plans = operations.map(plan => {
+    const op = tableOperationSchema.shape.op.safeParse(plan?.op)
+    return {op:op.success ? op.data : 'invalid',column:id(plan?.column),denominator:id(plan?.denominator),groupBy:id(plan?.groupBy)}
+  })
+  const claims = 'claims' in value && Array.isArray(value.claims) ? value.claims.slice(0,2).map(claim => ({left:key(claim?.left),right:key(claim?.right)})) : undefined
+  return {plans,claims}
 }

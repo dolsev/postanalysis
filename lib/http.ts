@@ -1,4 +1,4 @@
-import { analyze, answer, tableContextSchema, tableReferentSchema } from './analysis'
+import { analyze, answer, tableContextSchema, tableReferentSchema, type AnalysisIssues } from './analysis'
 import { BODY_LIMIT, FILE_LIMIT, HISTORY_LIMIT, QUESTION_LIMIT, TEXT_LIMIT, ReportError } from './contracts'
 import { z } from 'zod'
 import { workbook } from './workbook'
@@ -38,6 +38,7 @@ export async function handle(req: Request, action: 'analyze' | 'chat', choose: C
   let modelDuration = 0
   let tableMode: 'FULL_DATA' | 'SAMPLED_DATA' | undefined
   let tokenUsage: ModelUsage | undefined
+  const analysisIssues: AnalysisIssues = {}
   const headers = { 'Cache-Control': 'no-store', 'X-Request-ID': id }
   let code = 'ok'
   const model: Choose = async (instructions, data) => {
@@ -116,7 +117,7 @@ export async function handle(req: Request, action: 'analyze' | 'chat', choose: C
     }
     parseMs = Math.round(performance.now() - before)
     if (question === null) {
-      const { semantics, domain, ...dashboard } = await analyze(profile, model, userContext?.trim() || undefined)
+      const { semantics, domain, ...dashboard } = await analyze(profile, model, userContext?.trim() || undefined, analysisIssues)
       const context = { domain, semantics: semantics.map(({ column, role, uncertain, related }) => ({ column, role, uncertain, related })) }
       return Response.json({ ...dashboard, reportContext: signContext(context, 'table-report', binding) }, { headers })
     }
@@ -130,7 +131,8 @@ export async function handle(req: Request, action: 'analyze' | 'chat', choose: C
     code = e.code
     return Response.json({ code, message: e.message }, { status: e.status, headers })
   } finally {
-    console.info(JSON.stringify({ id, action, code, size, parseMs, tableMode, modelCalls, modelMs: Math.round(modelDuration), ...tokenUsage, totalMs: Math.round(performance.now() - start) }))
+    console.info(JSON.stringify({ id, action, code, size, parseMs, tableMode, modelCalls, modelMs: Math.round(modelDuration), ...tokenUsage,
+      analysisIssues:Object.keys(analysisIssues).length ? analysisIssues : undefined, totalMs: Math.round(performance.now() - start) }))
   }
 }
 

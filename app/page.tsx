@@ -200,7 +200,7 @@ export default function Page() {
         </div>
         <section className="hero">
           <div className="hero-copy"><p className="eyebrow">Главный вывод</p><h1 ref={heading} tabIndex={-1}>{report.title}</h1><p className="hero-narrative">{report.narrative}</p>
-            <details className="hero-evidence"><summary>Основание вывода</summary>{report.facts[0]?.basis}</details>
+            {report.facts[0]?.basis && <details className="hero-evidence"><summary>Основание вывода</summary>{report.facts[0].basis}</details>}
           </div>
           {report.facts.length > 1 && <div className="supporting-facts">
             {report.facts.slice(1).map((fact,i) => <div key={fact.id || i}><p>{fact.label}</p><strong>{fact.value === undefined ? '—' : format(fact.value)}</strong><details><summary>Расчёт</summary>{fact.basis}</details></div>)}

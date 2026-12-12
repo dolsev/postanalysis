@@ -89,6 +89,7 @@ type Extremes<T> = { lowest: { item: T; ties: number }; highest: { item: T; ties
 type TableComparison = { label: string; actual: number; plan: number; delta: number; unit?: string; basis: string }
 export type TableResult = {
   status: 'ok' | 'missing' | 'unsupported' | 'clarify'
+  failure?: 'semantic' | 'calculation' | 'unsupported'
   text: string
   basis: string | null
   value?: number
@@ -118,9 +119,9 @@ type Baseline = {
   hasNegative: boolean
 }
 type Measured = { value: number; used: SelectedRows; details?: Details; formula?: string; snapshotDate?: string }
-type Problem = Pick<TableResult, 'status' | 'text' | 'basis'>
-const unsupported = (text: string): Problem => ({ status: 'unsupported', text, basis: null })
-const clarify = (text: string): Problem => ({ status: 'clarify', text, basis: null })
+type Problem = Pick<TableResult, 'status' | 'text' | 'basis' | 'failure'>
+const unsupported = (text: string, failure: Problem['failure'] = 'unsupported'): Problem => ({ status: 'unsupported', text, basis: null, failure })
+const clarify = (text: string): Problem => ({ status: 'clarify', text, basis: null, failure: 'semantic' })
 const missing = (): Problem => ({ status: 'missing', text: NO_INFORMATION, basis: null })
 const isSafe = (value: number) => Number.isSafeInteger(Math.trunc(value))
 const additiveRoles = ['additive', 'plan', 'actual']
@@ -201,13 +202,13 @@ function measure(p: Profile, semantics: TableSemantics, plan: TableOperation, ro
     const weighted = plan.op === 'weightedAvg'
     const quotient = plan.ratioKind === 'quotient'
     if (values.some(([a, b]) => b < 0 || (plan.op === 'ratio' && !plan.ratioKind && (a < 0 || a > b))))
-      return unsupported('Показатели не образуют допустимые пары числителя и знаменателя.')
+      return unsupported('Показатели не образуют допустимые пары числителя и знаменателя.', 'semantic')
     const denominator = values.reduce((total, [, b]) => total + b, 0)
-    if (!denominator) return unsupported('Расчёт невозможен: знаменатель равен нулю.')
+    if (!denominator) return unsupported('Расчёт невозможен: знаменатель равен нулю.', 'calculation')
     const numerator = values.reduce((total, [a, b]) => total + (weighted ? a * b : a), 0)
     const delta = plan.op === 'planVsActual' ? numerator - denominator : undefined
     if (![denominator, numerator, delta ?? 0].every(isSafe) || (weighted && values.some(([value, weight]) => !isSafe(value * weight))))
-      return unsupported('Промежуточные значения выходят за допустимый диапазон.')
+      return unsupported('Промежуточные значения выходят за допустимый диапазон.', 'calculation')
     return { value: numerator / denominator * (weighted || quotient ? 1 : 100), used: pairs, details: { numerator, denominator, delta },
       formula: weighted ? 'сумма произведений значения на вес / сумма весов' : 'сумма числителя / сумма знаменателя' + (quotient ? '' : ' × 100') }
   }
@@ -218,7 +219,7 @@ function measure(p: Profile, semantics: TableSemantics, plan: TableOperation, ro
       return clarify('Для суммы остатков выберите одну дату и строки с однозначным ключом и полными значениями.')
   }
   const value = aggregate(used, index, plan.op)
-  if (value === null || !isSafe(value)) return unsupported('Результат выходит за допустимый диапазон.')
+  if (value === null || !isSafe(value)) return unsupported('Результат выходит за допустимый диапазон.', 'calculation')
   if (!baseline) return { value, used, snapshotDate,
     formula: plan.op === 'stddev' ? 'корень из среднего квадрата отклонений от среднего (по всей выборке)' : undefined }
   const baselineIssue = plan.op === 'share' ? baseline.issue : scopeProblem(p, [...rows, ...baseline.rows])
@@ -227,8 +228,8 @@ function measure(p: Profile, semantics: TableSemantics, plan: TableOperation, ro
     return clarify('Для сравнения неаддитивной меры укажите по одному наблюдению в текущей и базовой выборках.')
   const denominator = baseline.total
   if (denominator === null || (denominator === 0 && plan.op !== 'difference'))
-    return unsupported('Базовое значение отсутствует или непригодно для расчёта.')
-  if (!isSafe(denominator)) return unsupported('Базовое значение выходит за допустимый диапазон.')
+    return unsupported('Базовое значение отсутствует или непригодно для расчёта.', 'calculation')
+  if (!isSafe(denominator)) return unsupported('Базовое значение выходит за допустимый диапазон.', 'calculation')
   if (plan.op === 'share') {
     if (!plan.groupBy && !plan.filters?.length && !plan.baselineFilters?.length)
       return unsupported('Укажите часть отчёта для доли или две меры для отношения сумм.')
@@ -297,15 +298,19 @@ export function executeTableOperation(p: Profile, semantics: TableSemantics, pla
     || (baselineOperation && group && plan.op !== 'share') || (plan.grain && !groupIndices.some(i => semantics[i].role === 'date'))
     || (plan.sort === 'gap-desc' && plan.op !== 'planVsActual') || ((plan.top || plan.sort) && !group)
     || (plan.ratioKind && plan.op !== 'ratio'))
-    return unsupported('Параметры расчёта не согласованы с таблицей.')
+    return unsupported('Параметры расчёта не согласованы с таблицей.', 'semantic')
   if (plan.op !== 'count') {
-    if (column.uncertain || (paired && paired.uncertain)) return clarify('Уточните смысл показателя и его единицу измерения.')
-    if (p.columns[index].kind !== 'number') return unsupported('Выбранный столбец не содержит сопоставимых числовых значений.')
-    if (['identifier', 'category', 'date'].includes(column.role)) return unsupported('Операция недоступна для выбранного столбца.')
+    const detected = tableSignals(p).columns[index]
+    // A raw extremum needs the observed scale, not a decision about how to aggregate a rate.
+    const explicitRateExtremum = (plan.op === 'min' || plan.op === 'max') && detected.hint === 'rate' && detected.unit === '%'
+    if ((column.uncertain && !explicitRateExtremum) || (paired && paired.uncertain))
+      return clarify('Уточните смысл показателя и его единицу измерения.')
+    if (p.columns[index].kind !== 'number') return unsupported('Выбранный столбец не содержит сопоставимых числовых значений.', 'semantic')
+    if (['identifier', 'category', 'date'].includes(column.role)) return unsupported('Операция недоступна для выбранного столбца.', 'semantic')
     const snapshotSum = plan.op === 'sum' && column.role === 'snapshot'
     if (['sum', 'avg', 'share'].includes(plan.op) && !additiveRoles.includes(column.role)
       && !snapshotSum && !(plan.op === 'avg' && column.role === 'measurement'))
-      return unsupported('Показатель требует другого способа агрегации или проверенного знаменателя.')
+      return unsupported('Показатель требует другого способа агрегации или проверенного знаменателя.', 'semantic')
   }
   if (paired) {
     const linked = column.related === paired.column || paired.related === column.column
@@ -318,7 +323,7 @@ export function executeTableOperation(p: Profile, semantics: TableSemantics, pla
           && (plan.ratioKind === 'quotient' ? Boolean(column.unit && paired.unit) : comparable)
           && (column.role === 'plan') === (paired.role === 'plan')
     if (!linked || !validRoles || p.columns[pairedIndex].kind !== 'number' || index === pairedIndex)
-      return unsupported('Связь, единицы или роли выбранных показателей не позволяют выполнить расчёт.')
+      return unsupported('Связь, единицы или роли выбранных показателей не позволяют выполнить расчёт.', 'semantic')
   }
   const resolve = (filters: NonNullable<TableOperation['filters']>) =>
     filters.map(filter => ({ ...filter, column: p.headers[columnIndex(filter.column)] ?? '' }))
@@ -336,7 +341,7 @@ export function executeTableOperation(p: Profile, semantics: TableSemantics, pla
     }
   } catch (error) {
     if (!(error instanceof ReportError)) throw error
-    return unsupported('Не удалось применить фильтр к столбцу, включая формат даты или значения.')
+    return unsupported('Не удалось применить фильтр к столбцу, включая формат даты или значения.', 'semantic')
   }
   const operationLabel = plan.ratioKind ? 'Отношение' : tableOpLabels[plan.op]
   const label = plan.op === 'count' && !column ? operationLabel
@@ -365,7 +370,7 @@ export function executeTableOperation(p: Profile, semantics: TableSemantics, pla
   if (!group) {
     const result = measure(p, semantics, plan, rows, index, pairedIndex, baseline)
     if ('status' in result) return result
-    if (!isSafe(result.value)) return unsupported('Результат выходит за допустимый диапазон.')
+    if (!isSafe(result.value)) return unsupported('Результат выходит за допустимый диапазон.', 'calculation')
     return { status: 'ok', text: label + ' — ' + shown(result.value) + '.', basis: formatBasis(result, rows.length), value: result.value,
       label, unit, sourceUnit, details: result.details }
   }
@@ -413,7 +418,7 @@ export function executeTableOperation(p: Profile, semantics: TableSemantics, pla
         if (result.status === 'missing') continue
         return result
       }
-      if (!isSafe(result.value)) return unsupported('Результат выходит за допустимый диапазон.')
+      if (!isSafe(result.value)) return unsupported('Результат выходит за допустимый диапазон.', 'calculation')
       measured.push({ label, result, size: groupRows.length })
     }
     if (ranking) {

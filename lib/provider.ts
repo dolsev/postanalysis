@@ -81,9 +81,11 @@ export const cloudflare: Choose = async (instructions, data, options) => {
   }
   const choice = result?.choices?.[0]
   const message = z.string().max(12_000).safeParse(choice?.message?.content ?? result?.response)
-  if (message.success && (choice?.finish_reason == null || choice.finish_reason === 'stop')) {
-    try { return JSON.parse(message.data.trim().replace(/^\x60{3}(?:json)?\s*/i, '').replace(/\s*\x60{3}$/, '')) }
-    catch { /* Invalid output must not become a dashboard. */ }
+  if (!message.success || (choice?.finish_reason != null && choice.finish_reason !== 'stop')) {
+    throw new ReportError('model_response', 'Облачная модель не завершила ответ. Попробуйте позже.', 502)
   }
-  throw new ReportError('model_output', 'AI вернул ответ, который не удалось проверить.', 502)
+  try { return JSON.parse(message.data.trim().replace(/^\x60{3}(?:json)?\s*/i, '').replace(/\s*\x60{3}$/, '')) }
+  catch {
+    throw new ReportError('model_json', 'Не удалось прочитать ответ модели. Попробуйте задать вопрос иначе или повторить анализ.', 502)
+  }
 }

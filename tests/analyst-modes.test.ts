@@ -1,9 +1,10 @@
 import { readFileSync } from 'node:fs'
 import { strFromU8, strToU8, unzipSync, zipSync } from 'fflate'
 import { afterEach, expect, it, vi } from 'vitest'
-import { analyze, answer } from '../lib/analysis'
+import { analyze, answer, type AnalysisIssues } from '../lib/analysis'
 import { executeTableOperation, tableOperationSchema } from '../lib/calculation'
 import { handle } from '../lib/http'
+import { ReportError } from '../lib/contracts'
 import { profileTable } from '../lib/profile'
 import { AI_MODEL, cloudflare, fitsModelBudget } from '../lib/provider'
 import { tableInput } from '../lib/table-input'
@@ -47,13 +48,13 @@ it('считает аномалию вне выборки по всем стро
       expect(input.dataRows.slice(-20).map(([row]: [number]) => row)).toEqual(p.rowNumbers.slice(-20))
       expect(input.dataRows.some(([row]: [number]) => row === 151)).toBe(false)
       expect(input.profiles[2]).toMatchObject({min:80,max:918,missing:0,distinct:2,kind:'number'})
-      return {semantics:[],plans:[{op:'sum',column:'c2',groupBy:'c0'}],claims:[resultRef(7)]}
+      return {semantics:[],plans:[{op:'unsupported'},{op:'sum',column:'c2',groupBy:'c0'}],claims:[resultRef(7)]}
     })
     .mockImplementationOnce(async (_instructions, input) => {
       expect(input).not.toHaveProperty('dataRows')
       expect(JSON.stringify(input)).not.toContain('наблюдение за штатным')
-      expect(input.results[0]).toMatchObject({highest:{value:918},groupCount:300})
-      return {claims:[extreme(0)],charts:[{plan:0,type:'line'}]}
+      expect(input.results[0]).toMatchObject({id:1,highest:{value:918},groupCount:300})
+      return {claims:[extreme(1)],charts:[{plan:1,type:'line'}]}
     })
   const result = await analyze(p, choose)
   expect(result.narrative).toContain('918')
@@ -149,8 +150,14 @@ it('разрешает нейтральное наблюдение при рав
   const dashboard = await analyze(profile,choose)
   expect(dashboard.narrative).toContain('совпадает')
   expect(choose).toHaveBeenCalledTimes(1)
-  for (const plan of [{op:'sql',column:'c2'},{op:'sum',column:'c99'},{op:'sum',column:'c2',groupBy:['c0','c99']}])
-    await expect(analyze(profile,async () => ({semantics:[],plans:[plan]}))).rejects.toMatchObject({code:'model_output'})
+  for (const [plan, reason] of [[{op:'sql',column:'c2'},'unsupported'],[{op:'sum',column:'c99'},'semantic'],
+    [{op:'sum',column:'c2',groupBy:['c0','c99']},'semantic']] as const) {
+    const issues: AnalysisIssues = {}
+    const report = await analyze(profile,async () => ({semantics:[],plans:[plan]}),undefined,issues)
+    expect(issues[reason]).toBe(1)
+    expect(report.facts).toEqual([])
+    expect(report.narrative).toContain('Не удалось подтвердить')
+  }
 })
 
 it('проверяет доли разных мер по одной общей группе и рассчитывает отношение с явными единицами', async () => {
@@ -225,9 +232,9 @@ it('обрабатывает квоту, HTTP-ошибку, неполный о�
   fetch.mockResolvedValueOnce(Response.json({error:{message:'unavailable'}},{status:500}))
   await expect(cloudflare('system',{})).rejects.toMatchObject({code:'unavailable'})
   fetch.mockResolvedValueOnce(Response.json({success:true,result:{choices:[{finish_reason:'length',message:{content:'{}'}}]}}))
-  await expect(cloudflare('system',{})).rejects.toMatchObject({code:'model_output'})
+  await expect(cloudflare('system',{})).rejects.toMatchObject({code:'model_response'})
   fetch.mockResolvedValueOnce(Response.json({success:true,result:{response:'не JSON'}}))
-  await expect(cloudflare('system',{})).rejects.toMatchObject({code:'model_output'})
+  await expect(cloudflare('system',{})).rejects.toMatchObject({code:'model_json'})
   fetch.mockResolvedValueOnce(Response.json({success:true,result:{
     choices:[{finish_reason:'stop',message:{content:'{"checked":true}'}}],
     usage:{prompt_tokens:100,completion_tokens:70,completion_tokens_details:{reasoning_tokens:20}},
@@ -275,4 +282,72 @@ it('проверяет ссылки повторного ответа Gemma бе
   expect(result.narrative).toContain('выше на 838')
   expect(result.narrative).not.toContain('9999')
   expect(choose).toHaveBeenCalledTimes(2)
+})
+
+it('проверяет огрехи формы Gemma независимо от корректных выводов, плана, графика и вопроса', async () => {
+  const issues: AnalysisIssues = {}
+  const choose = vi.fn(async () => ({
+    domain:7,
+    semantics:[{column:'c99',role:'not-a-role'},{column:'c2',role:'additive',unit:null}],
+    plans:[{op:'sum',column:'c99'}, {op:'sum',column:'c2',groupBy:'c0'}],
+    claims:[{left:{plan:1,point:'highest'},right:{plan:1,point:'lowest'},field:'value'}, {left:{plan:0}}],
+    charts:[{plan:7,type:'line'}, {plan:1,series:['ошибка']}, {plan:1,type:'bubble'}],
+    hero:'{{1}} {{2}} Это важно для планирования нагрузки на лабораторию.',
+    why:false, questions:[7,'Как распределены пробы по датам?'],
+  }))
+  const result = await analyze(signalProfile(20,1),choose,undefined,issues)
+  expect(result.narrative).toContain('выше на 838')
+  expect(result.narrative).toContain('Это важно для планирования нагрузки на лабораторию.')
+  expect(result.narrative).not.toContain('{{2}}')
+  expect(result.facts.map(fact => fact.value)).toEqual([918])
+  expect(result.charts?.map(chart => chart.type)).toEqual(['line'])
+  expect(result.suggestedQuestions).toEqual(['Как распределены пробы по датам?'])
+  expect(issues).toMatchObject({schema:6, semantic:2, calculation:1})
+  expect(choose).toHaveBeenCalledTimes(1)
+})
+
+it('не публикует числа и написанные словами количества из объяснения Gemma', async () => {
+  const result = await analyze(signalProfile(20,1),async () => ({
+    plans:[{op:'sum',column:'c2',groupBy:'c0'}], claims:[extreme(0)],
+    hero:'{{1}} Это важно для оценки роста вдвое. {{2}} Это помогает оценить 9999 проб.',
+  }))
+  expect(result.narrative).toContain('выше на 838')
+  expect(result.narrative).not.toMatch(/вдвое|9999|\{\{/)
+})
+
+it.each([['model_json','json'],['model_response','provider']] as const)('возвращает читабельную сводку без AI-фактов при %s', async (code, category) => {
+  const issues: AnalysisIssues = {}
+  const result = await analyze(signalProfile(20,1),async () => { throw new ReportError(code,'техническое сообщение',502) },undefined,issues)
+  expect(result).toMatchObject({narrative:expect.stringContaining('Не удалось подтвердить выводы'),facts:[],charts:[]})
+  expect(issues).toEqual({[category]:1})
+})
+
+it('сохраняет график первого прохода при повреждённом JSON второго', async () => {
+  const choose = vi.fn().mockResolvedValueOnce({
+    plans:[{op:'sum',column:'c2',groupBy:'c0'}], claims:[{left:{plan:0,group:'несуществующая группа'}}], charts:[{plan:0}],
+  }).mockRejectedValueOnce(new ReportError('model_json','невалидный ответ',502))
+  const result = await analyze(signalProfile(20,1),choose)
+  expect(result.charts?.[0].points[1].value).toBe(918)
+  expect(result.facts).toEqual([])
+  expect(choose).toHaveBeenCalledTimes(2)
+})
+
+it('принимает карту ролей Gemma по ID и не переопределяет несогласованный ID', async () => {
+  const issues: AnalysisIssues = {}
+  const result = await analyze(signalProfile(20,1),async () => ({
+    semantics:{c2:{role:'additive'}, c1:{column:'c2',role:'identifier'}},
+    plans:[{op:'sum',column:'c2'}], claims:[resultRef(0)],
+  }),undefined,issues)
+  expect(result.semantics.find(item => item.column === 'c2')?.role).toBe('additive')
+  expect(result.facts).toHaveLength(1)
+  expect(issues).toEqual({schema:1})
+})
+
+it('определяет максимум явно размеченного процента при неясной базе агрегации', async () => {
+  const profile = profileTable([['Зона','Доля потерь, %'],['Верхняя','16'],['Нижняя','5']])
+  const roles = [{column:'c1',role:'rate',uncertain:true}] as const
+  const result = await answer(profile,'Максимальная доля потерь?',async () => ({plan:{op:'max',column:'c1'}}),[],{semantics:[...roles]})
+  expect(result).toMatchObject({status:'answer',text:expect.stringContaining('16%'),basis:expect.stringContaining('Исходные строки')})
+  const unsupported = await answer(profile,'Суммарная доля потерь?',async () => ({plan:{op:'sum',column:'c1'}}),[],{semantics:[...roles]})
+  expect(unsupported.status).toBe('clarify')
 })
