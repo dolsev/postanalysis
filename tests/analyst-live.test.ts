@@ -5,7 +5,8 @@ import { handle } from '../lib/http'
 import { cloudflare, type Choose } from '../lib/provider'
 import { workbook } from '../lib/workbook'
 
-it.skipIf(process.env.LIVE_ANALYST !== '1')('проверяет оба режима на реальной GPT-OSS-120B', async () => {
+const run = process.env.LIVE_ANALYST
+it.skipIf(run !== '1' && run !== 'small')('проверяет отчёты на реальной Gemma 4 26B', async () => {
   process.loadEnvFile('.env.local')
   const folder = process.env.ANALYST_ACCEPTANCE_DIR
   const checks: { name: string; content: BlobPart; sheet?: string; calls: number; question?: string }[] = []
@@ -18,13 +19,23 @@ it.skipIf(process.env.LIVE_ANALYST !== '1')('проверяет оба режи�
       {name:workbookName,content:book,sheet:sheets[0],calls:1},
     )
   }
-  const days = Array.from({length:300}, (_, i) => {
-    const date = new Date(Date.UTC(2026, 0, i + 1)).toISOString().slice(0, 10)
-    return [date, 'Культура клеток', i === 149 ? 918 : 80 + i % 4, 'Синтетический контроль измерения стабильной партии'].join(';')
-  })
-  const csv = ['Дата;Участок;Количество проб;Комментарий', ...days].join('\n')
-  checks.push({name:'lab.csv',content:csv,calls:2})
-  checks.push({name:'lab.csv',content:csv,calls:1,question:'В какой день количество проб было максимальным?'})
+  if (run === 'small') {
+    const water = [
+      'Дата;Зона водоснабжения;Объём подачи, м³;Потери, м³;Доля потерь, %',
+      '2026-03-03;Верхняя;1000;40;4', '2026-03-03;Нижняя;1200;60;5',
+      '2026-03-04;Верхняя;1000;50;5', '2026-03-04;Нижняя;1200;60;5',
+      '2026-03-05;Верхняя;1000;160;16', '2026-03-05;Нижняя;1200;60;5',
+    ].join('\n')
+    checks.push({name:'water-network.csv',content:water,calls:1})
+  } else {
+    const days = Array.from({length:300}, (_, i) => {
+      const date = new Date(Date.UTC(2026, 0, i + 1)).toISOString().slice(0, 10)
+      return [date, 'Участок А', i === 149 ? 918 : 80 + i % 4, 'Синтетический контроль измерения стабильной партии'].join(';')
+    })
+    const csv = ['Дата;Участок;Количество проб;Комментарий', ...days].join('\n')
+    checks.push({name:'lab.csv',content:csv,calls:2})
+    checks.push({name:'lab.csv',content:csv,calls:1,question:'В какой день количество проб было максимальным?'})
+  }
   let reportContext: string | undefined
   for (const {name, content, sheet, calls, question} of checks) {
     if (process.env.ANALYST_ACCEPTANCE_FILE && process.env.ANALYST_ACCEPTANCE_FILE !== name) continue

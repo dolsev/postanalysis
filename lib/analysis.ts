@@ -20,17 +20,25 @@ const modelOperation = tableOperationSchema.extend({meaning:z.string().optional(
 const chartSelection = z.object({
   plan:planReference, type:z.enum(['bar', 'line', 'pie', 'donut']), series:z.array(planReference).max(2).optional(),
 })
+const resultField = z.enum(['value','numerator','denominator','delta'])
 const operand = z.object({
   plan:planReference,
   group:z.string().max(512).optional(),
   point:z.enum(['highest','lowest','changed','previous']).optional(),
-  field:z.enum(['value','numerator','denominator','delta']).optional(),
+  field:resultField.optional(),
 }).strict().refine(value => !value.group || !value.point)
 const claim = z.object({
   left:operand,
   compare:z.enum(['higher','lower','equal']).optional(),
   right:operand.optional(),
-}).strict().refine(value => !!value.compare === !!value.right)
+  field:resultField.optional(),
+}).strict().refine(({left,right,compare,field}) => !!compare === !!right
+  && (!field || [left,right].every(ref => !ref?.field || ref.field === field)))
+  .transform(({left,right,compare,field}) => ({
+    left:field ? {...left,field} : left,
+    right:field && right ? {...right,field} : right,
+    compare,
+  }))
 const presentationFields = {
   claims:z.array(claim).max(2).optional(),
   charts:z.array(chartSelection).max(3).optional(),
@@ -38,13 +46,14 @@ const presentationFields = {
   next:z.string().max(240).optional(),
   questions:z.array(z.string().max(240)).max(4).optional(),
 }
-const presentationOutput = z.object(presentationFields).strict()
+const ignoredHero = z.string().max(800).transform(() => undefined)
+const presentationOutput = z.object({...presentationFields,hero:ignoredHero.optional()}).strict()
 const repairOutput = presentationOutput.extend({plans:z.array(modelOperation).max(MAX_PLANS).optional()})
 const analysisOutput = z.object({
   domain: domainSchema.optional(),
   semantics: modelSemantics,
   plans: z.array(modelOperation).max(MAX_PLANS),
-  hero: z.union([z.array(planReference).max(3), z.string().max(800).transform(() => undefined)]).optional(),
+  hero: z.union([z.array(planReference).max(3), ignoredHero]).optional(),
   ...presentationFields,
 })
 const chatOutput = z.union([
@@ -62,32 +71,30 @@ share — доля суммы по filters или каждой группе grou
 filters объединяются по AND, до 4, операции eq/ne/gt/gte/lt/lte, значения строками, даты YYYY-MM-DD. groupBy — ID или массив из двух IDs. grain:"day", "month" или "quarter" для дат. sort:"value-desc"/"value-asc" по значениям, "label-asc" по категориям, "gap-desc" по модулю отклонения для planVsActual. top — целое от 1 до 30, обычно с sort. Не добавляй к операции другие поля.`
 const semanticsGuide = `Дай семантику важных для плана колонок по ID (c0 — первая колонка). dataRows — пары [номер исходной строки, массив значений по порядку колонок]. Учитывай зерно, пропуски, смысл пар и единицы. Одних названий или числового сходства недостаточно.
 Элемент semantics: {"column":"c2","role":"rate","related":"c1","uncertain":true}; related — только обоснованный ID связанной меры. Допустимы короткий смысл meaning и подтверждаемая единица unit. Роли identifier, category, date, additive, rate, average, measurement (отдельное измерение), snapshot, cumulative, plan, actual, unknown. Неуверенность обозначай unknown или uncertain:true.`
-const analyst = `Ты опытный бизнес-аналитик. Определи предметную область произвольного отчёта. Найди наиболее важную закономерность для человека, принимающего решения. В зависимости от данных ищи динамику, отклонения, аномалии, концентрацию, диспропорции, соотношение затрат и результата, различия сегментов, план и факт, объём и качество, изменение эффективности и проблемы качества данных. Это ориентиры, используй только уместные. Оценивай существенность с учётом контекста и базы сравнения. Главный вывод может сочетать несколько показателей. Избегай механического пересказа итогов. Не придумывай причины, нормативы, цели и аномалии, не выдавай гипотезу за факт. userContext — подсказка о терминах.`
-const chartsGuide = `charts — до трёх карточек {"plan":0,"type":"bar"} по индексам plans, от нуля. План задаёт ось (groupBy), данные, фильтр и временное зерно. type: bar, line для времени, pie/donut для полного неотрицательного разбиения. Для bar/line необязательное "series":[1] добавляет метрику того же разреза, выборки и единицы. Сохраняй временное разрешение, нужное для главного вывода. Графики должны подтверждать или дополнять Hero. Выбирай только полезные графики.`
-const presentationGuide = `Сформируй Hero на русском из двух-трёх предложений: что обнаружено, почему это важно и что стоит проверить при наличии основания. Для вывода верни claims (до двух проверяемых утверждений). Поля left и right — ссылки {"plan":0}; для группы добавь "group":"точная метка" или "point":"highest"/"lowest"/"changed"/"previous" для экстремумов или пары наибольшего изменения между наблюдаемыми датами. "field":"delta" допустимо для отклонения план–факт или difference/change. Пример сравнения {"left":{"plan":0,"point":"highest"},"compare":"higher","right":{"plan":0,"point":"lowest"}}. compare допустим higher, lower, equal. Сопоставляй одинаковые единицы, меры и основание агрегации; для связи разноразмерных показателей дай два отдельных утверждения. Простое наблюдение {"left":{"plan":1}}. Сервер подставит значения и подписи. "why" — один короткий инфинитив после «Это помогает» (например «оценить, где искать потери»). "next" — один инфинитив после «Стоит» (например «сопоставить затраты с количеством обращений»). В why и next избегай чисел и новых утверждений. "questions" — до четырёх конкретных вопросов по текущим данным. При слабых основаниях оставь claims пустым. ${chartsGuide}`
-const planGuide = `Верни domain (короткое название предметной области), semantics, plans (до ${MAX_PLANS} операций). Проверяй гипотезы о значимости по полному охвату, учитывай объёмы при сравнении качественных показателей. Если есть столбец средних или долей и база для весов, используй weightedAvg для общего значения. Если есть явная пара факт и план, для сопоставления используй planVsActual со связью related. Фильтры и периоды выбирай по данным. При недостатке оснований допустим короткий или пустой план.`
-const finalExample = `{"claims":[{"left":{"plan":0,"point":"highest"},"right":{"plan":0,"point":"lowest"},"compare":"higher"}],"charts":[{"plan":0,"type":"line"}],"why":"оценить стабильность показателя","next":"проверить разрез по сегментам","questions":["Как различаются значения между сегментами?"]}`
-const planExample = `{"domain":"производство","semantics":[{"column":"c1","role":"additive"}],"plans":[{"op":"sum","column":"c1","groupBy":"c0"}]`
+const analyst = `Ты аналитик произвольного отчёта. Выбери один вывод, важный для решения. Сначала ищи необычное изменение относительно собственной истории либо сопоставимых групп. Оцени масштаб относительно обычного уровня и вклада в общий результат. Если доступна относительная мера (доля, ставка, результат на единицу объёма), проверь её динамику и повторяется ли направление в нескольких сегментах. Если доступны ресурсы и результат, определи, какая группа даёт больше или меньше результата на единицу ресурса и насколько значителен её объём. Смысл вывода должен выходить за простое ранжирование абсолютных сумм. При ровной динамике и обычных различиях дай нейтральное наблюдение. Не выдумывай причины или нормы.`
+const chartsGuide = `charts — до трёх объектов {"plan":0,"type":"bar"} по индексам plans, от нуля. Группировка операции задаёт ось. Типы bar, line для времени, pie/donut для полного неотрицательного состава. Для bar/line необязательное "series":[1] добавляет метрику того же разреза, выборки и единицы. Выбирай только графики, которые помогают понять вывод.`
+const presentationGuide = `Hero состоит из 2–3 предложений. claims — до двух утверждений от главного к вспомогательному. Простое значение: {"left":{"plan":0}}. Сравнение: {"left":{"plan":0,"group":"метка текущей группы"},"right":{"plan":0,"group":"метка базы"},"compare":"higher"}. compare: higher, lower, equal. Ссылка на группу также может иметь point:"highest"|"lowest"|"changed"|"previous". changed/previous — пара наблюдаемых дат с наибольшим изменением. field:"delta" — отклонение план–факт или разница. В claims передавай только ссылки. why — зачем это важно, как короткое продолжение «Это помогает…» в инфинитиве. next — обоснованный следующий шаг после «Стоит…» в инфинитиве. В этих полях не добавляй чисел и новых утверждений. questions — до четырёх конкретных вопросов по отчёту. При слабых основаниях верни claims:[]. ${chartsGuide}`
+const planGuide = `Верни domain (предмет отчёта), semantics для нужных полей и планы для одного главного вывода и полезных графиков (до ${MAX_PLANS}). Для относительной меры проверь направление отдельно в тех же сегментах или сравни минимум одного периода и максимум другого по одному столбцу через min/max с точными group. Для эффективности используй отношение обоснованных сумм либо weightedAvg с подтверждённым весом. Для концентрации ресурсов и результата можно сравнить share с одинаковыми groupBy, filters и baselineFilters. Если эффективность и объём дополняют друг друга, приведи отдельное утверждение по каждой из этих мер. Не сравнивай итоги полного и неполного периода.`
+const finalExample = `{"claims":[{"left":{"plan":0,"group":"метка текущей группы"},"right":{"plan":1,"group":"метка базы"},"compare":"higher"}],"charts":[{"plan":0,"type":"line","series":[1]}],"why":"оценить масштаб наблюдения","next":"сравнить сопоставимые сегменты","questions":["Как различаются значения между сегментами?"]}`
+const planExample = `{"domain":"предмет","semantics":[{"column":"c1","role":"measurement"}],"plans":[{"op":"min","column":"c1","groupBy":"c0"},{"op":"max","column":"c1","groupBy":"c0"}]`
 const fullInstructions = `${analyst}
-Режим FULL_DATA. В dataRows присутствуют все строки. Самостоятельно оцени данные и предложи выводы, подтверждающие их вычисления и графики. Не ограничивайся статистикой профиля. Числа будут проверены сервером.
+FULL_DATA. dataRows содержит все строки. userContext — подсказка о терминах. Изучи значения, выбери значимый эффект и операции для его проверки.
 ${semanticsGuide}
 ${operations}
 ${planGuide}
 ${presentationGuide}
-Если наблюдение связано с распределением ресурсов и результатов, сравни их доли для одной и той же группы. Два плана share с одинаковыми groupBy, filters и baselineFilters дают сравнимые доли, даже если исходные меры различаются.
-Если есть показатель эффективности, проверь, меняется ли он вместе с абсолютным результатом. Большой синхронный сдвиг ставки по сегментам обычно содержательнее обычного разброса объёмов. Проверяй его сравнением одной ставки по тем же сегментам либо сравнением минимума в одном периоде и максимума в другом. Для этого допустимо сравнить две операции min/max по одному столбцу, явно выбрав "group" у обеих ссылок. Ставки обобщай по взвешенному среднему или отношению обоснованных сумм. Избегай сравнения итогов полного и неполного периода.
-Используй именно структуру ${planExample},${finalExample.slice(1)}. Не возвращай поля hero, title, narrative, explanation и не вкладывай значение в claims. Не возвращай поля, отсутствующие в формате.`
+Структура JSON: ${planExample},${finalExample.slice(1)}. Свободный текст Hero в отдельном поле не возвращай.`
 const sampleInstructions = `${analyst}
-Режим SAMPLED_DATA. Ты получил только часть исходного отчёта. Полный размер — поле rows. Не делай окончательные количественные выводы по выборке. Выдвини гипотезы и задай вычисления, которые сервер выполнит по всем строкам. Для проверки отклонений используй операции с соответствующим зерном, распределением и базой сравнения. Если важное отклонение может теряться при укрупнении периода, добавь одну операцию по исходным датам.
+SAMPLED_DATA. dataRows содержит часть отчёта, rows — число всех строк. Предложи гипотезы и вычисления по полному отчёту. Проверь исходное временное зерно, если укрупнение может скрыть отклонение. Окончательные выводы появятся после серверного расчёта.
 ${semanticsGuide}
 ${operations}
 ${planGuide}
 ${chartsGuide}
-Верни только domain, semantics, plans и предварительные charts. Используй именно структуру ${planExample},"charts":[{"plan":0,"type":"line"}]}. Не добавляй других полей.`
+Структура JSON: ${planExample},"charts":[{"plan":0,"type":"bar"}]}.`
 const verifiedResultsGuide = `${analyst}
-Оценивай проверенные сервером результаты из results. Каждая ссылка plan указывает поле id результата. Если результат недоступен, несопоставим или основания недостаточно, исключи утверждение. shownPoints может содержать только часть рассчитанных групп; highest/lowest охватывают все группы. observedPeriods показывает число исходных периодов в агрегате. Не сопоставляй абсолютные итоги при разном охвате периода. Если крайнее отклонение на исходном зерне существенно, выбери его как главный вывод вместо размытого укрупнения. Подтверди или пересмотри предварительные графики.
+Используй только results, ссылка plan — это id результата. highest/lowest охватывают все рассчитанные группы, shownPoints показывает только часть. observedPeriods показывает охват периода. Исключи недоступные и несопоставимые сравнения. Проверь, подтверждают ли результаты исходную гипотезу, и оцени значимость с учётом истории, других групп и относительной величины эффекта.
 ${presentationGuide}
-Используй именно структуру ${finalExample}. Не возвращай поля hero, title, narrative, explanation и не вкладывай значение в claims.`
+Структура JSON: ${finalExample}.`
 const finalInstructions = verifiedResultsGuide + '\nДополнительные вычисления недоступны на этом шаге.'
 const repairInstructions = verifiedResultsGuide + `\nЕсли проверенного результата не хватает и remainingPlans больше нуля, можешь добавить до remainingPlans операций в поле plans. Для новых операций продолжай нумерацию после последнего id. Учитывай profiles и ранее установленные роли. ${operations}`
 const chatInstructions = `Ты бизнес-аналитик. Составь один проверяемый план по текущему вопросу, используя ID из profiles и доступную domain как подсказку. Числа вычисляет сервер по всем строкам. Читай текущий вопрос с учётом прошлых вопросов и подтверждённого priorPlan. Унаследуй из priorPlan нужный период, фильтр или группу только при ясной отсылке. Вопрос может касаться любой колонки.
@@ -117,7 +124,7 @@ function measurable(item: Executed) {
   return item.result.status === 'ok' && item.result.comparableGroups !== false && (item.result.value !== undefined || !!item.result.points?.length)
 }
 
-type Presentation = z.infer<typeof presentationOutput>
+type Presentation = Omit<z.infer<typeof presentationOutput>, 'hero'>
 
 function resolveOperand(p: Profile, executed: Executed[], ref: z.infer<typeof operand>) {
   const item = executed[ref.plan]
@@ -400,7 +407,7 @@ export async function analyze(p: Profile, choose: Choose, userContext?: string):
     if (!final.success) throw invalid()
     return {...structuredDashboard(p, executed, final.data), ...context}
   }
-  if (claims.some(item => !verifyClaim(p, executed, item))) {
+  if (claims[0] && !verifyClaim(p, executed, claims[0])) {
     const remainingPlans = MAX_PLANS - plans.length
     const profiles = input.profiles.map(({id,name,kind,unit}) => ({id,name,kind,unit,role:semantics[columnIndex(id)].role}))
     const final = repairOutput.safeParse(await choose(repairInstructions, {

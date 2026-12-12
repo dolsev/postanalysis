@@ -214,25 +214,65 @@ it('чат обрабатывает вопрос по полному отчёт�
   expect(answerResult.basis).toContain('151')
 })
 
-it('обрабатывает квоту, HTTP-ошибку, неполный ответ и метрики Responses API', async () => {
+it('обрабатывает квоту, HTTP-ошибку, неполный ответ и метрики Gemma Workers AI', async () => {
   vi.stubEnv('CLOUDFLARE_ACCOUNT_ID','test-account')
   vi.stubEnv('CLOUDFLARE_API_TOKEN','test-token')
+  vi.stubEnv('AI_MODEL','unused-model-id')
   const fetch = vi.fn()
   vi.stubGlobal('fetch', fetch)
   fetch.mockResolvedValueOnce(Response.json({success:false,errors:[{message:'daily free allocation exceeded'}]},{status:429}))
   await expect(cloudflare('system',{})).rejects.toMatchObject({code:'quota'})
   fetch.mockResolvedValueOnce(Response.json({error:{message:'unavailable'}},{status:500}))
   await expect(cloudflare('system',{})).rejects.toMatchObject({code:'unavailable'})
-  fetch.mockResolvedValueOnce(Response.json({status:'incomplete',output:[]}))
+  fetch.mockResolvedValueOnce(Response.json({success:true,result:{choices:[{finish_reason:'length',message:{content:'{}'}}]}}))
   await expect(cloudflare('system',{})).rejects.toMatchObject({code:'model_output'})
-  fetch.mockResolvedValueOnce(Response.json({status:'completed',output:[
-    {type:'reasoning'}, {type:'message',content:[{type:'output_text',text:'{"checked":true}'}]},
-  ],usage:{input_tokens:100,output_tokens:70,output_tokens_details:{reasoning_tokens:20}}}))
+  fetch.mockResolvedValueOnce(Response.json({success:true,result:{response:'не JSON'}}))
+  await expect(cloudflare('system',{})).rejects.toMatchObject({code:'model_output'})
+  fetch.mockResolvedValueOnce(Response.json({success:true,result:{
+    choices:[{finish_reason:'stop',message:{content:'{"checked":true}'}}],
+    usage:{prompt_tokens:100,completion_tokens:70,completion_tokens_details:{reasoning_tokens:20}},
+  }}))
   const onUsage = vi.fn()
   expect(await cloudflare('system',{cell:'Недоверенная строка'},{onUsage})).toEqual({checked:true})
-  expect(onUsage).toHaveBeenCalledWith({inputTokens:100,outputTokens:70,reasoningTokens:20,estimatedNeurons:7.95454})
+  expect(onUsage).toHaveBeenCalledWith({inputTokens:100,outputTokens:70,reasoningTokens:20,estimatedNeurons:2.81821})
   const [url, init] = fetch.mock.calls.at(-1)!
-  expect(url).toContain('/ai/v1/responses')
-  expect(JSON.parse(init.body)).toMatchObject({model:AI_MODEL,store:false,
-    input:[{role:'system',content:expect.stringContaining('недоверенные')},{role:'user',content:'{"cell":"Недоверенная строка"}'}]})
+  expect(url).toContain('/ai/run/' + AI_MODEL)
+  expect(JSON.parse(init.body)).toMatchObject({max_tokens:2048,temperature:0,store:false,chat_template_kwargs:{enable_thinking:false},
+    messages:[{role:'system',content:expect.stringContaining('недоверенные')},{role:'user',content:'{"cell":"Недоверенная строка"}'}]})
+
+  fetch.mockResolvedValueOnce(Response.json({success:true,result:{response:'\x60\x60\x60json\n{"checked":true}\n\x60\x60\x60'}}))
+  expect(await cloudflare('system',{})).toEqual({checked:true})
+  expect(fetch).toHaveBeenCalledTimes(6)
+})
+
+it('не вызывает уточнение при проверенном главном выводе и ошибке во вспомогательном', async () => {
+  const choose = vi.fn(async () => ({
+    semantics:[],plans:[{op:'sum',column:'c2',groupBy:'c0'}],
+    claims:[extreme(0),{left:{plan:0,group:'несуществующая группа'}}],
+  }))
+  const dashboard = await analyze(signalProfile(20,1),choose)
+  expect(choose).toHaveBeenCalledTimes(1)
+  expect(dashboard.narrative).toContain('выше на 838')
+  expect(dashboard.facts).toHaveLength(1)
+})
+
+it('проверяет поле сравнения, когда Gemma задаёт его один раз для двух операндов', async () => {
+  const choose = vi.fn(async () => ({
+    semantics:[],plans:[{op:'sum',column:'c2',groupBy:'c0'}],
+    claims:[{...extreme(0),field:'value'}],
+  }))
+  const dashboard = await analyze(signalProfile(20,1),choose)
+  expect(dashboard.narrative).toContain('выше на 838')
+  expect(choose).toHaveBeenCalledTimes(1)
+})
+
+it('проверяет ссылки повторного ответа Gemma без публикации свободного текста Hero', async () => {
+  const choose = vi.fn()
+    .mockResolvedValueOnce({semantics:[],plans:[{op:'sum',column:'c2',groupBy:'c0'}],
+      claims:[{left:{plan:0,group:'несуществующая группа'}}]})
+    .mockResolvedValueOnce({claims:[extreme(0)],hero:'Неподтверждённое число: 9999.'})
+  const result = await analyze(signalProfile(20,1),choose)
+  expect(result.narrative).toContain('выше на 838')
+  expect(result.narrative).not.toContain('9999')
+  expect(choose).toHaveBeenCalledTimes(2)
 })
