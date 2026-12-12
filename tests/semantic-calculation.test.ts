@@ -28,7 +28,7 @@ it('профилирует все допустимые колонки без п�
   expect(fitsModelBudget('system prompt', payload)).toBe(true)
 })
 
-it('применяет роли консервативно для SLA, кода, остатка и непрозрачного показателя', () => {
+it('сохраняет ограничения известных ролей и предупреждает о неоднозначных столбцах', () => {
   const { run, semantics } = fixture([['SLA', 'SKU', 'X', 'YTD'], ['98', '7321', '21', '210'], ['80', '7318', '19', '230']], [
     { column: 'c0', role: 'additive', meaning: 'Суммировать', unit: 'шт' },
     { column: 'c1', role: 'additive' },
@@ -40,18 +40,18 @@ it('применяет роли консервативно для SLA, кода,
   expect(semantics[0].meaning).toBeUndefined()
   expect(run({ op: 'sum', column: 'c0' }).status).toBe('unsupported')
   expect(run({ op: 'sum', column: 'c1' }).status).toBe('unsupported')
-  expect(run({ op: 'sum', column: 'c2' }).status).toBe('clarify')
+  const warning = expect.stringContaining('столбца «X»')
+  expect(run({ op: 'sum', column: 'c2' })).toMatchObject({ status: 'ok', value: 40, warnings: [warning] })
+  expect(run({ op: 'count', groupBy: 'c2' })).toMatchObject({
+    status: 'ok', points: [{ label: '21', value: 1 }, { label: '19', value: 1 }], warnings: [warning],
+  })
   expect(run({ op: 'sum', column: 'c3' }).status).toBe('unsupported')
 })
 
-it('вычисляет долю, план-факт и среднее с весами по связанным столбцам', () => {
+it('вычисляет долю, план-факт и среднее с весами по явно выбранным столбцам', () => {
   const { run } = fixture([
     ['Узел', 'Отправлено, шт', 'Просрочено, шт', 'План, шт', 'Среднее время, мин'],
     ['Запад', '100', '15', '120', '2'], ['Восток', '10', '1', '100', '20'],
-  ], [
-    { column: 'c2', role: 'additive', related: 'c1' },
-    { column: 'c3', role: 'plan', related: 'c1' },
-    { column: 'c4', role: 'average', related: 'c1' },
   ])
   expect(run({ op: 'ratio', column: 'c2', denominator: 'c1' }).value).toBeCloseTo(100 * 16 / 110)
   expect(run({ op: 'planVsActual', column: 'c1', denominator: 'c3' })).toMatchObject({
@@ -72,8 +72,25 @@ it('проверяет полноту пар, подмножество и нул
   expect(complete.run(ratio).value).toBeCloseTo(100 * 5 / 14)
   expect(fixture([['Отправлено', 'Просрочено'], ['10', '3'], ['', '2']], roles).run(ratio).status).toBe('clarify')
   expect(fixture([['Отправлено', 'Просрочено'], ['2', '3']], roles).run(ratio).status).toBe('unsupported')
-  expect(fixture([['Отправлено', 'Просрочено'], ['0', '0']], roles).run(ratio).text).toContain('равен нулю')
+  for (const numerator of ['0', '5']) {
+    const zero = fixture([['Отправлено', 'Просрочено'], ['0', numerator]], roles).run(ratio)
+    expect(zero).toMatchObject({ status: 'unsupported', text: expect.stringContaining('знаменатель равен нулю') })
+    expect(zero.value).toBeUndefined()
+  }
   expect(complete.run({ ...ratio, denominator: 'c99' }).status).toBe('unsupported')
+})
+
+it('пропускает группу с нулевым знаменателем и сохраняет точки остальных групп', () => {
+  const { run } = fixture([['Узел', 'Количество отправлений, шт', 'Просрочено, шт'],
+    ['Запад', '10', '2'], ['Восток', '0', '0'], ['Север', '20', '1']])
+  const plan = { op: 'ratio', column: 'c2', denominator: 'c1', groupBy: 'c0' }
+  expect(run(plan)).toMatchObject({
+    status: 'ok', allowedTypes: ['bar'], points: [{ label: 'Запад', value: 20 }, { label: 'Север', value: 5 }],
+    warnings: [expect.stringContaining('знаменатель равен нулю')],
+  })
+  expect(run({ ...plan, filters: [{ column: 'c0', value: 'Восток' }] })).toMatchObject({
+    status: 'unsupported', text: expect.stringContaining('знаменатель равен нулю'),
+  })
 })
 
 it('определяет крайние отклонения план-факт по всем группам до ограничения выдачи', () => {
@@ -118,7 +135,7 @@ it('считает срез остатка по одной дате и пров�
   expect(run({ ...sum, filters: [{ column: 'c0', op: 'lte', value: '2026-02-31' }] }).status).toBe('unsupported')
 })
 
-it('сохраняет повторы и защищает расчёты от итогов, смешанных валют и пересекающихся периодов', () => {
+it('сохраняет повторы, исключает итоги и разделяет разные валюты', () => {
   const mixed = fixture([['Объект', 'ISO 4217', 'Затраты'], ['A', 'RUB', '100'], ['B', 'USD', '30'], ['C', 'USD', '20']])
   expect(mixed.run({ op: 'sum', column: 'c2' }).status).toBe('clarify')
   expect(mixed.run({ op: 'sum', column: 'c2', groupBy: 'c1' })).toMatchObject({
@@ -131,12 +148,37 @@ it('сохраняет повторы и защищает расчёты от и
   expect(mixed.run({ op: 'count', groupBy: 'c0' }).comparableGroups).toBe(true)
   expect(mixed.run({ op: 'sum', column: 'c2', filters: [{ column: 'c1', value: 'USD' }] })).toMatchObject({ value: 50, unit: 'USD' })
   const totals = fixture([['Группа', 'Сумма'], ['Юг', '20'], ['Юг', '20'], ['Север', '10'], ['Итого', '50']])
-  expect(totals.run({ op: 'avg', column: 'c1' }).status).toBe('clarify')
+  expect(totals.run({ op: 'avg', column: 'c1' })).toMatchObject({
+    status: 'ok', value: 50 / 3, warnings: [expect.stringContaining('Итоговые строки исключены')],
+  })
+  expect(totals.run({ op: 'share', column: 'c1', baselineFilters: [], groupBy: 'c0' })).toMatchObject({
+    status: 'ok', points: [{ label: 'Юг', value: 80 }, { label: 'Север', value: 20 }],
+    warnings: [expect.stringContaining('Итоговые строки исключены')],
+  })
   const detail = totals.run({ op: 'sum', column: 'c1', filters: [{ column: 'c0', op: 'ne', value: 'Итого' }] })
   expect(detail.value).toBe(50)
   expect(detail.basis).toContain('Совпадающие записи не удалены')
-  const periods = fixture([['Период', 'Выручка'], ['2026-01', '100'], ['2026-02', '150'], ['2026-Q1', '400']])
-  expect(periods.run({ op: 'sum', column: 'c1' }).status).toBe('clarify')
+})
+
+it('продолжает расчёт при разных сценариях и уровнях периода с предупреждениями', () => {
+  const { run } = fixture([['Период', 'Сценарий', 'Выручка'],
+    ['2026-01', 'План', '100'], ['2026-02', 'Факт', '150'], ['2026-Q1', 'Факт', '400']])
+  const plan = { op: 'sum', column: 'c2' }
+  const warnings = [expect.stringContaining('разных сценариев'), expect.stringContaining('разного уровня детализации')]
+  expect(run(plan)).toMatchObject({ status: 'ok', value: 650, warnings })
+  expect(run({ ...plan, groupBy: 'c0', grain: 'month' })).toMatchObject({
+    status: 'ok', allowedTypes: ['bar'], warnings,
+    points: [{ label: '2026-01', value: 100 }, { label: '2026-02', value: 150 }, { label: '2026-Q1', value: 400 }],
+  })
+})
+
+it('строит линию по датам, когда подпись итога находится в столбце даты', () => {
+  const { run } = fixture([['Дата', 'Выручка'], ['01.01.2026', '100'], ['01.02.2026', '150'], ['Итого', '250']])
+  expect(run({ op: 'sum', column: 'c1', groupBy: 'c0', grain: 'month' })).toMatchObject({
+    status: 'ok', allowedTypes: ['line'], timeGrain: 'month',
+    points: [{ label: '2026-01', value: 100 }, { label: '2026-02', value: 150 }],
+    warnings: [expect.stringContaining('Итоговые строки исключены')],
+  })
 })
 
 it('сохраняет дневной всплеск при месячном масштабе и на длинном ряду', () => {

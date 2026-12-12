@@ -19,7 +19,7 @@ it('вычисляет после семантического плана и с�
       {op:'ratio',column:'c3',denominator:'c2'},
       {op:'ratio',column:'c3',denominator:'c2',groupBy:'c0'},
     ],
-    hero:[0,1],
+    claims:[{plan:0},{plan:1}], hero:'{{1}} {{2}} Разберите нагрузку узлов, чтобы уточнить причину отставания.',
     charts:[{plan:2,type:'pie'},{plan:2,type:'bar'}],
   }))
   const dashboard = await analyze(logistics(), choose, 'Данные двух сортировочных узлов')
@@ -29,11 +29,12 @@ it('вычисляет после семантического плана и с�
     mode:'FULL_DATA',dataRows:[[2,['Восток','100','90','12']],[3,['Запад','200','150','3']]],
   }))
   expect(dashboard.domain).toBe('logistics')
-  expect(dashboard.title).toBe('Факт ниже плана на 60 шт')
-  expect(dashboard.narrative).toContain('240 шт при плане 300 шт')
+  expect(dashboard.title).toContain('80%')
+  expect(dashboard.narrative).toContain('Разберите нагрузку узлов')
   expect(dashboard.narrative).toContain('6,25%')
   expect(JSON.stringify(dashboard)).not.toContain('непроверенный комментарий модели')
-  expect(dashboard.facts[0].basis).toContain('Числитель — 15, знаменатель — 240')
+  expect(dashboard.facts[0].basis).toContain('Числитель — 240, знаменатель — 300')
+  expect(dashboard.facts[1].basis).toContain('Числитель — 15, знаменатель — 240')
   expect(dashboard.charts?.map(chart => chart.type)).toEqual(['bar'])
   expect(dashboard.charts?.[0].points.map(({label,value}) => ({label,value}))).toEqual([
     {label:'Восток',value:12/90*100},{label:'Запад',value:3/150*100},
@@ -68,14 +69,14 @@ it('отличает отсутствие данных, неопределённ
   await expect(answer(profile, 'Какой итог?', async () => ({plan:{op:'sum',column:'c99'}}))).rejects.toMatchObject({code:'model_output',status:502})
 })
 
-it('не суммирует столбец с непрозрачным названием по одной догадке модели', async () => {
+it('показывает предупреждение, когда модель явно предложила расчёт по столбцу с непрозрачным названием', async () => {
   const profile = profileTable([['Точка','X'],['А','3'],['Б','4']])
   const dashboard = await analyze(profile, async () => ({
     semantics:[{column:'c1',role:'additive',meaning:'Число заявок'}],
     plans:[{op:'sum',column:'c1'}],
   }))
-  expect(dashboard.title).toBe('Строк в отчёте — 2')
-  expect(dashboard.charts).toEqual([])
+  expect(dashboard.title).toBe('X — 7')
+  expect(dashboard.warnings).toContain('Смысл или единица столбца «X» требуют уточнения.')
   expect(dashboard.semantics[1]).toMatchObject({role:'unknown',uncertain:true})
 })
 
@@ -103,7 +104,7 @@ it('передаёт модели редкие категории небольш
 it('сохраняет дневной пик в серии длиннее месяца', async () => {
   const rows = Array.from({length:40}, (_, i) => [new Date(Date.UTC(2026, 0, i + 1)).toISOString().slice(0, 10),i === 17 ? '91' : '5'])
   const dashboard = await analyze(profileTable([['Дата','Отправления'],...rows]), async () => ({
-    semantics:[],plans:[{op:'sum',column:'c1',groupBy:'c0',grain:'day'}],hero:[0],charts:[{plan:0,type:'line'}],
+    semantics:[],plans:[{op:'sum',column:'c1',groupBy:'c0',grain:'day'}],charts:[{plan:0,type:'line'}],
   }))
   expect(dashboard.chart?.points).toHaveLength(40)
   expect(dashboard.chart?.points[17]).toMatchObject({label:'2026-01-18',value:91})
@@ -113,10 +114,13 @@ it('сохраняет дневной пик в серии длиннее мес
 it('показывает дневное изменение рядом с месячной серией из длинного отчёта', async () => {
   const rows = Array.from({length:135}, (_, i) => [new Date(Date.UTC(2026, 0, i + 1)).toISOString().slice(0, 10),i === 114 ? '91' : i === 115 ? '10' : '5'])
   const dashboard = await analyze(profileTable([['Дата','Отправления'],...rows]), async () => ({
-    semantics:[],plans:[{op:'sum',column:'c1'},{op:'sum',column:'c1',groupBy:'c0',grain:'month'}],hero:[0],charts:[{plan:1,type:'line'}],
+    plans:[{op:'sum',column:'c1',groupBy:'c0',grain:'day'},{op:'sum',column:'c1',groupBy:'c0',grain:'month'}],
+    claims:[{left:{plan:0,point:'changed'},right:{plan:0,point:'previous'}}],
+    hero:'{{1}} На месячном графике можно оценить, насколько этот всплеск повлиял на весь период.',
+    charts:[{plan:1,type:'line'}],
   }))
   expect(dashboard.chart?.points).toHaveLength(5)
-  expect(dashboard.narrative).toContain('с 5 (2026-04-24) до 91 (2026-04-25)')
+  expect(dashboard.narrative).toContain('«2026-04-25») выше на 86, чем «2026-04-24» (91 и 5)')
   expect(dashboard.facts[0].basis).toContain('116')
 })
 
@@ -136,8 +140,8 @@ it('разрешает отдельные итоги по валютам и не
   const profile = profileTable([['Узел','ISO 4217','Выручка'],['А','RUB','100'],['Б','USD','50']])
   const plan = {op:'sum',column:'c2',groupBy:'c0'}
   const dashboard = await analyze(profile, async () => ({semantics:[],plans:[plan],charts:[{plan:0,type:'bar'}]}))
-  expect(dashboard.title).toBe('Строк в отчёте — 2')
-  expect(dashboard.charts).toEqual([])
+  expect(dashboard.chart?.title).toContain('Число строк')
+  expect(dashboard.chart?.points.map(point => point.value)).toEqual([1,1])
   const grouped = await answer(profile,'Покажи выручку по узлам',async () => ({plan}))
   expect(grouped.status).toBe('answer')
   expect(grouped.text).toContain('А — 100 RUB')
@@ -151,12 +155,14 @@ it('сравнивает на столбчатом графике подписа
   const dashboard = await analyze(logistics(), async () => ({
     semantics:[{column:'c2',role:'actual',related:'c1'}],
     plans:[{op:'planVsActual',column:'c2',denominator:'c1'}, {op:'planVsActual',column:'c2',denominator:'c1',groupBy:'c0'}],
-    hero:[0],charts:[{plan:1,type:'bar'}],
+    claims:[{plan:0},{plan:1,point:'lowest',field:'delta'}],
+    hero:'{{1}} {{2}} Начните разбор отклонения с Запада.',
+    charts:[{plan:1,type:'bar'}],
   }))
   expect(dashboard.chart).toMatchObject({title:'Отклонение от плана · Узел',unit:'шт',points:[{label:'Восток',value:-10},{label:'Запад',value:-50}]})
-  expect(dashboard.narrative).toContain('выполнение 80%')
-  expect(dashboard.narrative).toContain('наибольшее отставание у «Запад» — 50 шт')
-  expect(dashboard.facts[0].basis).toContain('Числитель — 150, знаменатель — 200')
+  expect(dashboard.narrative).toContain('80%')
+  expect(dashboard.narrative).toContain('(«Запад») — -50 шт')
+  expect(dashboard.facts[1].basis).toContain('Числитель — 150, знаменатель — 200')
 })
 
 it('показывает допустимую сумму единственной аддитивной меры при пустом плане', async () => {

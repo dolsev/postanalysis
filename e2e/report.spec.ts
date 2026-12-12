@@ -1,4 +1,7 @@
 import { test, expect } from '@playwright/test'
+import { readFileSync } from 'node:fs'
+import { analyze } from '../lib/analysis'
+import { profileCSV } from '../lib/profile'
 
 test('выбор листа, ошибка и повтор, замена отчёта, текст', async ({page}) => {
   let selected = ''
@@ -16,7 +19,12 @@ test('выбор листа, ошибка и повтор, замена отчё
     } else selected = 'Текст'
     return route.fulfill({json:{title:selected,narrative:'Подтверждённое наблюдение.',rows:1,facts:[{basis:'Источник'}],chart:null}})
   })
-  await page.route('**/api/chat', route=>route.fulfill({json:{text:selected + ' — 8.',basis:'Строка 2'}}))
+  let questions = 0
+  await page.route('**/api/chat', route => {
+    if (++questions === 1) return route.fulfill({json:{status:'answer',text:selected + ' — 8.',basis:'Строка 2'}})
+    expect(route.request().postData()).toContain(JSON.stringify([{question:'Сколько?',answer:'Юг — 8.'}]))
+    return route.fulfill({json:{status:'no_information',text:'В этом отчете нет такой информации',basis:null}})
+  })
   await page.goto('/')
   await expect(page.locator('input[type=file]')).toBeEnabled()
   await page.locator('input[type=file]').setInputFiles('public/demo/regions.xlsx')
@@ -27,6 +35,9 @@ test('выбор листа, ошибка и повтор, замена отчё
   await page.getByLabel('Ваш вопрос').fill('Сколько?')
   await page.getByRole('button',{name:'Спросить',exact:true}).click()
   await expect(page.locator('article')).toContainText('Юг — 8')
+  await page.getByLabel('Ваш вопрос').fill('Кто там руководитель?')
+  await page.getByRole('button',{name:'Спросить',exact:true}).click()
+  await expect(page.locator('article').last()).toContainText('В этом отчете нет такой информации')
   await page.getByRole('button',{name:'Заменить отчёт'}).click()
   await expect(page.locator('article')).toHaveCount(0)
   await page.getByText('Вставить текст отчёта',{exact:true}).click()
@@ -61,15 +72,16 @@ test('адаптивный стартовый экран', async ({page}) => {
   }
 })
 
-test('показывает ограничение, если подтверждённого Hero нет', async ({page}) => {
-  await page.route('**/api/analyze', route => route.fulfill({ json:{
-    title:'Сводка отчёта', narrative:'Не удалось подтвердить выводы по этому отчёту.',
-    facts:[], rows:6, chart:null,
-  } }))
+test('показывает авторский Hero и запасной график без выбранных моделью утверждений', async ({page}) => {
+  const draft = 'Объём отправлений заметно различается по регионам. Проверьте, как распределены смены.'
+  const profile = profileCSV(readFileSync('public/demo/logistics.csv'))
+  const dashboard = await analyze(profile, async (_instructions, _data, options) => options?.format === 'text' ? draft : {plans:[]})
+  await page.route('**/api/analyze', route => route.fulfill({json:dashboard}))
   await page.goto('/')
   await expect(page.locator('input[type=file]')).toBeEnabled()
   await page.locator('input[type=file]').setInputFiles('public/demo/logistics.csv')
-  await expect(page.getByText('Ограниченный анализ', {exact:true})).toBeVisible()
-  await expect(page.getByText('Не удалось подтвердить выводы по этому отчёту.', {exact:true})).toBeVisible()
-  await expect(page.getByText('Основание вывода', {exact:true})).toHaveCount(0)
+  await expect(page.getByText('Главный вывод', {exact:true})).toBeVisible()
+  await expect(page.getByText(draft, {exact:true})).toBeVisible()
+  await expect(page.getByText('Основание вывода', {exact:true})).toBeVisible()
+  await expect(page.getByText('Данные и расчёт', {exact:true}).first()).toBeVisible()
 })

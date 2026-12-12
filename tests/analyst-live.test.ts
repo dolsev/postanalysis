@@ -7,7 +7,7 @@ import { ReportError } from '../lib/contracts'
 import { tableOperationSchema } from '../lib/calculation'
 import { workbook } from '../lib/workbook'
 
-type Check = { name:string; content:BlobPart; sheet?:string; calls:number; question?:string }
+type Check = { name:string; content:BlobPart; sheet?:string; stages:number; question?:string }
 const run = process.env.LIVE_ANALYST
 it.skipIf(run !== '1' && run !== 'small')('проверяет отчёты на реальной Gemma 4 26B', async () => {
   process.loadEnvFile('.env.local')
@@ -18,8 +18,8 @@ it.skipIf(run !== '1' && run !== 'small')('проверяет отчёты на 
     const book = readFileSync(join(folder, workbookName))
     const { sheets } = await workbook(book)
     checks.push(
-      {name:'test_margin_anomaly.csv',content:readFileSync(join(folder, 'test_margin_anomaly.csv')),calls:1},
-      {name:workbookName,content:book,sheet:sheets[0],calls:1},
+      {name:'test_margin_anomaly.csv',content:readFileSync(join(folder, 'test_margin_anomaly.csv')),stages:1},
+      {name:workbookName,content:book,sheet:sheets[0],stages:1},
     )
   }
   if (run === 'small') {
@@ -29,17 +29,22 @@ it.skipIf(run !== '1' && run !== 'small')('проверяет отчёты на 
       '2026-03-04;Верхняя;1000;50;5', '2026-03-04;Нижняя;1200;60;5',
       '2026-03-05;Верхняя;1000;160;16', '2026-03-05;Нижняя;1200;60;5',
     ].join('\n')
-    checks.push({name:'water-network.csv',content:water,calls:1})
+    checks.push({name:'water-network.csv',content:water,stages:1})
   } else {
     const days = Array.from({length:300}, (_, i) => {
       const date = new Date(Date.UTC(2026, 0, i + 1)).toISOString().slice(0, 10)
       return [date, 'Участок А', i === 149 ? 918 : 80 + i % 4, 'Синтетический контроль измерения стабильной партии'].join(';')
     })
     const csv = ['Дата;Участок;Количество проб;Комментарий', ...days].join('\n')
-    checks.push({name:'lab.csv',content:csv,calls:2})
-    checks.push({name:'lab.csv',content:csv,calls:1,question:'В какой день количество проб было максимальным?'})
+    checks.push({name:'lab.csv',content:csv,stages:2})
+    checks.push({name:'lab.csv',content:csv,stages:1,question:'В какой день количество проб было максимальным?'})
   }
   const totals = {calls:0,inputTokens:0,outputTokens:0,estimatedNeurons:0}
+  const countCloudCall = () => {
+    if (run === 'small' && (totals.calls >= 7 || totals.estimatedNeurons >= 420))
+      throw new ReportError('live_budget', 'Остановлена живая проверка по лимиту теста.', 503)
+    totals.calls++
+  }
   async function send({name,content,sheet,question}: Check, reportContext?: string) {
     const form = new FormData()
     form.append('file', new Blob([content]), name)
@@ -48,41 +53,47 @@ it.skipIf(run !== '1' && run !== 'small')('проверяет отчёты на 
       form.append('question', question)
       if (reportContext) form.append('reportContext', reportContext)
     }
-    let attempts = 0
+    let stages = 0
+    const callsBefore = totals.calls
     const outputs: unknown[] = []
     const adapter: Choose = async (instructions,data,options) => {
-      if (run === 'small' && (totals.calls >= 7 || totals.estimatedNeurons >= 420))
-        throw new ReportError('live_budget', 'Остановлена живая проверка по лимиту теста.', 503)
-      attempts++
-      totals.calls++
-      const output = await cloudflare(instructions,data,{...options,onUsage:usage => {
-        totals.inputTokens += usage.inputTokens
-        totals.outputTokens += usage.outputTokens
-        totals.estimatedNeurons += usage.estimatedNeurons
-        options?.onUsage?.(usage)
-      }})
+      countCloudCall()
+      stages++
+      const output = await cloudflare(instructions, data, {
+        ...options,
+        onRetry: () => {
+          countCloudCall()
+          options?.onRetry?.()
+        },
+        onUsage: usage => {
+          totals.inputTokens += usage.inputTokens
+          totals.outputTokens += usage.outputTokens
+          totals.estimatedNeurons += usage.estimatedNeurons
+          options?.onUsage?.(usage)
+        },
+      })
       outputs.push(output)
       return output
     }
     const response = await handle(new Request('http://localhost/api', {method:'POST',body:form}), question ? 'chat' : 'analyze', adapter)
     const result = await response.json()
     // Print dashboard summaries only for the synthetic fixtures in this opt-in run.
-    console.info(JSON.stringify({fixture:name, question:!!question, status:response.status, code:result.code, calls:attempts,
+    console.info(JSON.stringify({fixture:name, question:!!question, status:response.status, code:result.code, calls:totals.calls - callsBefore, stages,
       hero:result.narrative, answer:result.text, chartCount:result.charts?.length, facts:result.facts?.map((fact: {value:number}) => fact.value)}))
     if (response.status !== 200 || process.env.LIVE_ANALYST_DIAGNOSTICS === '1') console.info(JSON.stringify({outputShapes:outputs.map(shape)}))
     if (process.env.LIVE_ANALYST_DIAGNOSTICS === '1') console.info(JSON.stringify({planStructure:outputs.map(planStructure)}))
     expect.soft(response.status).toBe(200)
-    return {result,attempts,ok:response.ok}
+    return {result,stages,ok:response.ok}
   }
   const successes = new Map<string,{check:Check; context?:string}>()
   let reportContext: string | undefined
   for (const check of checks) {
-    const {name,sheet,calls,question} = check
+    const {name,sheet,stages:expectedStages,question} = check
     if (process.env.ANALYST_ACCEPTANCE_FILE && process.env.ANALYST_ACCEPTANCE_FILE !== name) continue
-    const {result,attempts,ok} = await send(check, reportContext)
+    const {result,stages,ok} = await send(check, reportContext)
     reportContext = result.reportContext
-    if (calls === 1 && !question) expect.soft(attempts).toBeLessThanOrEqual(2)
-    else expect.soft(attempts).toBe(calls)
+    if (expectedStages === 1 && !question) expect.soft(stages).toBeLessThanOrEqual(2)
+    else expect.soft(stages).toBe(expectedStages)
     if (question) expect.soft(result.text ?? '').toContain('918')
     else {
       expect.soft(result.facts?.length ?? 0).toBeGreaterThan(0)
@@ -101,8 +112,8 @@ it.skipIf(run !== '1' && run !== 'small')('проверяет отчёты на 
     if (chosen) {
       const [name,question,expected] = chosen
       const report = successes.get(name)!
-      const {result,attempts} = await send({...report.check,calls:1,question},report.context)
-      expect.soft(attempts).toBe(1)
+      const {result,stages} = await send({...report.check,stages:1,question},report.context)
+      expect.soft(stages).toBe(1)
       expect.soft(result.text ?? '').toContain(expected)
       expect.soft(result.basis).toBeTruthy()
     }

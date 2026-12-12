@@ -116,7 +116,7 @@ it('проверяет ID числа, показатель и дословную
     quoteIds:['s0'],observations:[{...observations[0],id:'n200'},{...observations[1],metric:'доход'}],
   }))
   expect(result.textContext.observations).toEqual([])
-  expect(result.narrative).toBe('На Севере за январь обработано 20 заказов.')
+  expect(result.narrative).toBe('На Севере за январь обработано 20 заказов. На Юге за январь обработано 30 заказов.')
 })
 it('считает по всем подходящим наблюдениям и цитирует основание', async () => {
   const result = await textReport(source,'Всего обработано?',async()=>({

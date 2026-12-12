@@ -1,7 +1,7 @@
 'use client'
 
 import { useEffect, useRef, useState } from 'react'
-import { type Chart, type ChatReply, type Dashboard, FILE_LIMIT, HISTORY_LIMIT, QUESTION_LIMIT, TEXT_LIMIT, format, formatRows } from '../lib/contracts'
+import { type Chart, type ChatHistoryEntry, type ChatReply, type Dashboard, FILE_LIMIT, HISTORY_LIMIT, QUESTION_LIMIT, TEXT_LIMIT, format, formatRows } from '../lib/contracts'
 import { demos } from '../lib/demos'
 import ReportChart from './report-chart'
 
@@ -10,7 +10,7 @@ type Message = { question: string; text: string; basis: string | null }
 async function submit<T>(endpoint: string, file: File, signal: AbortSignal, options: {
   question?: string
   sheet?: string
-  history?: string[]
+  history?: ChatHistoryEntry[]
   reportContext?: string
   chatContext?: string
 } = {}): Promise<T> {
@@ -116,7 +116,7 @@ export default function Page() {
       const { chatContext: nextContext, text, basis } = await submit<ChatReply>('chat', file, job.signal, {
         question: q,
         sheet,
-        history: history.slice(-HISTORY_LIMIT).map(m => m.question),
+        history: history.slice(-HISTORY_LIMIT).map(({ question, text }) => ({ question, answer: text })),
         reportContext: report?.reportContext,
         chatContext: chatContext.current,
       })

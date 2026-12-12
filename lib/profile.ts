@@ -144,30 +144,32 @@ export function profileTable([headers = [], ...input]: string[][], sourceLines?:
   if (rows.length * headers.length > CELL_LIMIT || input.some(row => row.length > headers.length))
     throw new ReportError('cells', 'Таблица превышает 250 000 ячеек или содержит строки шире заголовка.', 422)
   const totalsRows = new Set(rows.flatMap((row, i) => row.some(cell => /^(итого|всего|итог|подытог|total|subtotal|grand total)(?:[\s:;,.—–-]|$)/i.test(cell.trim())) ? [i] : []))
-  const totals = totalsRows.size > 0
+  const detail = totalsRows.size && totalsRows.size < rows.length ? rows.filter((_, i) => !totalsRows.has(i)) : rows
   const percentColumns = new Set(options.percentColumns)
   headers.forEach((_, i) => {
-    const values = rows.map(row => row[i]).filter(Boolean)
+    const values = detail.map(row => row[i]).filter(Boolean)
     if (values.length && values.every(value => /%$/.test(value) && numberOf(value.slice(0, -1)) !== null)) {
       percentColumns.add(i)
-      rows.forEach(row => { if (row[i]) row[i] = row[i].slice(0, -1).trim() })
+      rows.forEach(row => {
+        if (row[i].endsWith('%') && numberOf(row[i].slice(0, -1)) !== null) row[i] = row[i].slice(0, -1).trim()
+      })
     }
     if (values.length && values.every(value => dateOf(value) !== null)) {
-      rows.forEach(row => { if (row[i]) row[i] = dateOf(row[i])! })
+      rows.forEach(row => { row[i] = dateOf(row[i]) ?? row[i] })
     }
   })
   const columns: Column[] = headers.map((name, i) => {
-    const values = rows.map(r => r[i]).filter(v => v !== '')
+    const values = detail.map(r => r[i]).filter(v => v !== '')
     const identifier = /идентификатор|код|номер|телефон|артикул|^индекс$|^год$|^year$|(^|\W)(?:id|sku|inn)($|\W)/i.test(name.replace(/_/g, ' ')) || values.some(v => /^0\d+$/.test(v))
     const numeric = values.length > 0 && values.every(v => numberOf(v) !== null)
     const date = values.length > 0 && values.every(v => dateOf(v) !== null)
     const kind = identifier ? 'identifier' : date ? 'date' : numeric ? 'number' : 'category'
-    return { name, kind, missing: rows.length - values.length }
+    return { name, kind, missing: rows.filter(row => row[i] === '').length }
   })
   const profile: Profile = { rows: rows.length, headers, records: rows, rowNumbers: entries.map(e => e.number), columns,
-    warnings: totals ? ['Обнаружены итоговые строки. Для расчёта выберите один уровень детализации.'] : [] }
-  const descriptors = columns.map((column, i) => columnSignals(column.name, column.kind, rows.map(row => row[i]).filter(Boolean), percentColumns.has(i)))
-  const duplicates = rows.length - new Set(rows.map(row => JSON.stringify(row))).size
+    warnings: [] }
+  const descriptors = columns.map((column, i) => columnSignals(column.name, column.kind, detail.map(row => row[i]).filter(Boolean), percentColumns.has(i)))
+  const duplicates = detail.length - new Set(detail.map(row => JSON.stringify(row))).size
   signals.set(profile, { columns: descriptors, totals: totalsRows, duplicates })
   if (duplicates) profile.warnings.push('Обнаружено повторяющихся записей: ' + format(duplicates) + '. Записи сохранены.')
   return profile

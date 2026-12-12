@@ -38,7 +38,11 @@ describe('CSV → сводка → вопрос', () => {
     const data = profileCSV(bytes('Артикул,Количество\n001,15\nИтого:,15'))
     const semantics = validateTableSemantics(data, [])
     expect(semantics[0].role).toBe('identifier')
-    expect(executeTableOperation(data, semantics, {op:'sum',column:'c1'}).status).toBe('clarify')
+    expect(executeTableOperation(data, semantics, {op:'sum',column:'c0'}).status).toBe('unsupported')
+    expect(executeTableOperation(data, semantics, {op:'sum',column:'c1'})).toMatchObject({
+      status:'ok', value:15, warnings:[expect.stringContaining('Итоговые строки исключены')],
+      basis:expect.stringContaining('Исходные строки: 2.'),
+    })
   })
   it('отвечает на основании расчёта по выбранной мере', async () => {
     const res = await handle(request(csv,'Сколько всего отправлений?'),'chat',async()=>({

@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs'
 import { expect, it, vi } from 'vitest'
 import { NO_INFORMATION, ReportError } from '../lib/contracts'
 import { MODEL_CONTEXT_LIMIT } from '../lib/provider'
@@ -53,7 +54,8 @@ it('проверяет разные числовые упоминания, на�
   })
   const result = await textReport(prose, null, choose)
   expect(choose).toHaveBeenCalledTimes(1)
-  expect(result.narrative).toBe(prose)
+  expect(result.narrative).toContain('1 500 отправлений (во вторник).')
+  expect(result.facts[0].basis).toBe(prose)
   expect(result.chart?.points).toEqual([
     { label: 'В понедельник', value: 1200, basis: prose },
     { label: 'во вторник', value: 1500, basis: prose },
@@ -61,6 +63,52 @@ it('проверяет разные числовые упоминания, на�
   expect(textContextSchema.safeParse(result.textContext).success).toBe(true)
   expect(result.textContext.observations[2]).toMatchObject({ scope: 'part', subsetOf: 'n1' })
   expect(JSON.stringify(result.textContext)).not.toContain('отправлений')
+})
+
+it('показывает авторский вывод и строит график при неполном описании наблюдений', async () => {
+  const first = 'В филиале Север 12.02.2026 обработано 40 заявок.'
+  const second = '13.02.2026 обработано 70 заявок.'
+  const hero = {
+    title: 'Нагрузка выросла за сутки',
+    narrative: 'За сутки объём вырос с 40 до 70 заявок. Вероятно, потребуется проверить график дежурств. Где возникла очередь?',
+  }
+  const result = await textReport(first + ' ' + second, null, async () => ({
+    hero: { ...hero, narrative: hero.narrative + ' Посмотрим журнал обращений.' },
+    quoteIds: ['s0', 's1'], observations: [
+      { ...actual, id: 'n0', metric: 'обработано', unit: 'заявок', period: '12.02.2026', category: 'Север' },
+      { id: 'n1', metric: 'обработано', unit: 'заявок', period: '13.02.2026', modality: 'actual' },
+    ],
+  }))
+  expect(result).toMatchObject(hero)
+  expect(result.facts[0].basis).toBe(first + '\n' + second)
+  expect(result.charts?.[0]).toMatchObject({
+    type: 'line', points: [
+      { label: '2026-02-12', value: 40, basis: first },
+      { label: '2026-02-13', value: 70, basis: second },
+    ],
+  })
+})
+
+it('при поломанном ответе модели собирает Hero и основание из исходного текста', async () => {
+  const source = 'Новый график снизил ожидание в офисе. Команда расширит проверку на соседние офисы.'
+  const result = await textReport(source, null, async () => { throw new ReportError('model_json', 'Тест.', 502) })
+  expect(result).toMatchObject({
+    narrative: source,
+    facts: [{ basis: 'Новый график снизил ожидание в офисе.\nКоманда расширит проверку на соседние офисы.' }],
+  })
+})
+
+it('восстанавливает график из однозначных наблюдений без извлечения модели', async () => {
+  const observatory = readFileSync(new URL('./fixtures/acceptance-observatory.txt', import.meta.url), 'utf8')
+  const choose = async () => 'Невалидная форма ответа.'
+  const result = await textReport(observatory, null, choose)
+  expect(result.chart?.points.map(({ value }) => value)).toEqual([120, 160, 240])
+  expect(result.narrative).toContain('240 снимков')
+  expect(result.facts[0].basis).toContain('В среду проверено 240 снимков.')
+  expect(result.facts[0].basis).not.toContain('300')
+
+  const followup = await textReport(prose, null, choose)
+  expect(followup.chart?.points.map(({ value }) => value)).toEqual([1200, 1500])
 })
 
 it('вычисляет долю только относительно проверенного целого и повторно использует снимок в чате', async () => {
@@ -122,15 +170,24 @@ it('включает все прямо названные периоды и ис
   }))
   expect(direct).toMatchObject({ status: 'answer', text: 'Сумма — 2 700 отправлений.' })
   await expect(textReport(source, question, async () => ({ ...sum, anchorId: 's0' })))
-    .rejects.toMatchObject({ code: 'model_output', status: 502 })
+    .resolves.toMatchObject({ status: 'no_information', text: NO_INFORMATION, basis: null })
 })
 
-it('считает в одном вызове без снимка, сохраняет контекст предыдущего вопроса', async () => {
+it('считает в одном вызове без снимка, сохраняет историю вопросов и ответов', async () => {
   const choose = vi.fn(async (_prompt: string, data: unknown) => {
-    expect(data).toMatchObject({ previousQuestions: ['Что произошло во вторник?'], question: 'А насколько больше?' })
+    expect(data).toMatchObject({
+      history: [
+        { question: 'Готов ли отчёт?' },
+        { question: 'Что произошло во вторник?', answer: 'Обработано 1 500 отправлений.' },
+      ],
+      question: 'А насколько больше?',
+    })
     return { observations, reply: { kind: 'compare', op: 'difference', baseId: 'n0', currentId: 'n1' } }
   })
-  const result = await textReport(prose, 'А насколько больше?', choose, ['Что произошло во вторник?'])
+  const result = await textReport(prose, 'А насколько больше?', choose, [
+    'Готов ли отчёт?',
+    { question: 'Что произошло во вторник?', answer: 'Обработано 1 500 отправлений.' },
+  ])
   expect(result).toMatchObject({ status: 'answer', text: 'Разность — 300 отправлений.' })
   expect(choose).toHaveBeenCalledTimes(1)
 })
@@ -150,7 +207,8 @@ it('отличает дату от числа показателя и сохра
     }
   })
   expect(result.textContext.complete).toBe(true)
-  expect(result.narrative).toBe('Узел Запад обработал 65 шт. за утреннюю смену.')
+  expect(result.narrative).toBe(source)
+  expect(result.facts[0].basis).toContain('Узел Запад обработал 65 шт. за утреннюю смену.')
 })
 
 it('отбрасывает конфликтующие привязки одного числа, сохраняя другое подтверждённое наблюдение', async () => {
@@ -221,7 +279,7 @@ it('не заимствует единицу у соседнего числа', 
   expect(result.narrative).toBe(source)
 })
 
-it('различает отсутствие данных, уточнение, неподдерживаемый расчёт и техническое нарушение контракта', async () => {
+it('различает отсутствие данных, уточнение, неподдерживаемый расчёт и недоступность модели', async () => {
   const question = 'Кто был директором?'
   expect(await textReport(prose, question, async () => ({ reply: { kind: 'no_information' } })))
     .toMatchObject({ status: 'no_information', text: NO_INFORMATION, basis: null })
@@ -229,9 +287,24 @@ it('различает отсутствие данных, уточнение, н
     expect(await textReport(prose, question, async () => ({ reply: { kind } }))).toMatchObject({ status: kind })
   }
   await expect(textReport(prose, question, async () => ({ reply: { kind: 'quote', quoteIds: ['s99'] } })))
-    .rejects.toMatchObject({ code: 'model_output', status: 502 })
+    .resolves.toMatchObject({ status: 'no_information', text: NO_INFORMATION, basis: null })
   await expect(textReport(prose, question, async () => { throw new ReportError('unavailable', 'Тест.', 503) }))
     .rejects.toMatchObject({ code: 'unavailable', status: 503 })
+})
+
+it('при ошибке формы отвечает прямой цитатой и не принимает историю за источник', async () => {
+  const source = 'Руководитель проекта: Анна Соколова.'
+  const choose = async () => { throw new ReportError('model_response', 'Тест.', 502) }
+  expect(await textReport(source, 'Кто руководитель проекта?', choose))
+    .toMatchObject({ status: 'answer', text: source, basis: source })
+  expect(await textReport(source, 'Кто директор компании?', choose, [
+    { question: 'Кто директор компании?', answer: 'Ольга Громова.' },
+  ])).toMatchObject({ status: 'no_information', text: NO_INFORMATION, basis: null })
+  expect(await textReport('Руководитель проекта: не указан.', 'Кто руководитель проекта?', choose))
+    .toMatchObject({ status: 'no_information', text: NO_INFORMATION, basis: null })
+  expect(await textReport('Руководитель проекта не указан.', 'Кто руководитель проекта?', async () =>
+    ({ kind: 'quote', quoteIds: ['s0'], unexpected: true })))
+    .toMatchObject({ status: 'no_information', text: NO_INFORMATION, basis: null })
 })
 
 it('ограничивает сериализованный контекст при длинном тексте и истории до обращения к провайдеру', async () => {
