@@ -1,5 +1,7 @@
 import { analyze, answer, tableContextSchema, tableReferentSchema, type AnalysisIssues } from './analysis'
-import { BODY_LIMIT, FILE_LIMIT, HISTORY_LIMIT, QUESTION_LIMIT, TEXT_LIMIT, ReportError, type ChatHistoryEntry } from './contracts'
+import {
+  BODY_LIMIT, FILE_LIMIT, HISTORY_LIMIT, QUESTION_LIMIT, TEXT_LIMIT, ReportError, type ChatHistoryEntry,
+} from './contracts'
 import { z } from 'zod'
 import { workbook } from './workbook'
 import { textReport, textContextSchema, textReferentSchema } from './text'

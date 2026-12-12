@@ -1,11 +1,12 @@
 import { z } from 'zod'
+import { numberLiterals } from './chat-evidence'
 import { executeTableOperation, groupingIds, tableOperationSchema, type TableOperation } from './calculation'
-import { format, formatRows, NO_INFORMATION, ReportError, type Chart, type ChatHistoryEntry, type ChatResult, type Dashboard, type Profile } from './contracts'
+import { format, formatRows, NO_INFORMATION, OFF_TOPIC, ReportError, TEXT_LIMIT, type Chart, type ChatHistoryEntry, type ChatResult, type Dashboard, type Profile } from './contracts'
 import { tableSignals } from './profile'
 import { chatInstructions, draftInstructions, finalInstructions, fullInstructions, MAX_PLANS, sampleInstructions } from './prompts'
 import { fitsModelBudget, type Choose } from './provider'
 import { tableInput } from './table-input'
-import { columnIndex, tableSemanticSchema, tableSemanticsSchema, validateTableSemantics, type TableSemantics } from './table-semantics'
+import { columnIdSchema, columnIndex, tableSemanticSchema, tableSemanticsSchema, validateTableSemantics, type TableSemantics } from './table-semantics'
 
 const domainSchema = z.string().trim().min(1).max(80)
 export const tableContextSchema = z.object({domain:domainSchema.optional(),semantics:tableSemanticsSchema}).strict()
@@ -54,15 +55,9 @@ const modelResponse = z.object({
   domain:z.unknown().optional(), semantics:z.unknown().optional(), plans:z.unknown().optional(), claims:z.unknown().optional(),
   charts:z.unknown().optional(), hero:z.unknown().optional(), questions:z.unknown().optional(),
 })
-const chatOutput = z.union([
-  z.object({plan:modelOperation, semantics:modelSemantics.optional(), focus:z.enum(['highest','lowest']).optional()}).strict(),
-  z.object({status:z.enum(['no_information','unsupported'])}).strict(),
-  z.object({status:z.literal('clarify'), about:z.enum(['metric','category','period','unit','baseline']).optional()}).strict(),
-])
-
 const invalid = () => new ReportError('model_output', 'AI предложил основание или расчёт, который не удалось проверить.', 502)
 
-function validPlanColumns(p: Profile, plan: TableOperation) {
+function validPlanColumns(p: Profile, plan: Omit<TableOperation, 'op'>) {
   const ids = [plan.column, plan.denominator, ...groupingIds(plan.groupBy), ...[...(plan.filters ?? []), ...(plan.baselineFilters ?? [])].map(f => f.column)]
   return ids.every(id => id === undefined || columnIndex(id) < p.columns.length)
 }
@@ -293,55 +288,60 @@ function resultsForModel(p: Profile, selection: Presentation & {domain?:string},
   return payload
 }
 
-function renderCharts(p: Profile, executed: PlanResults, selection: Presentation['charts'], issue: Issue) {
-  const charts: Chart[] = []
-  const used = new Set<string>()
-  for (const {plan:index, type:requested, series} of selection) {
-    const id = 'planned-' + index
-    if (charts.some(chart => chart.id === id)) continue
-    const item = executed[index]
-    if (!measurable(item)) {
-      if (!item) issue('semantic')
-      continue
-    }
-    const {result} = item
-    const type = requested ?? result.allowedTypes?.[0]
-    if (!type || !result.allowedTypes?.includes(type)) {
-      issue('unsupported')
-      continue
-    }
-    const sourcePoints = result.points
-    if (!sourcePoints) continue
-    const comparisons = type === 'bar' && item.plan.op === 'planVsActual' ? result.comparisons : undefined
-    const label = comparisons ? 'Отклонение от плана' : labelOf(p, item)
-    const dimension = result.dimension
-    const points = comparisons ? comparisons.map(point => ({label:point.label,value:point.delta,
-      basis:point.basis + ' Факт ' + format(point.actual) + ' − план ' + format(point.plan) + ' = ' + format(point.delta) + '.'})) : sourcePoints
-    const compatible = !comparisons && (type === 'bar' || type === 'line') ? [...new Set(series)].flatMap(id => {
-      const other = executed[id]
-      if (!other || id === index || !measurable(other) || !other.result.allowedTypes?.includes(type)
-        || other.result.unit !== result.unit || (!result.unit && other.plan.column !== item.plan.column)
-        || (type === 'bar' && other.plan.op === 'planVsActual')
-        || JSON.stringify(groupingIds(other.plan.groupBy)) !== JSON.stringify(groupingIds(item.plan.groupBy))
-        || other.plan.grain !== item.plan.grain || JSON.stringify(other.plan.filters ?? []) !== JSON.stringify(item.plan.filters ?? [])
-        || other.result.points?.length !== points.length) return []
-      const matched = new Map(other.result.points.map(point => [point.label, point]))
-      if (matched.size !== points.length || new Set(points.map(point => point.label)).size !== points.length
-        || points.some(point => !matched.has(point.label))) return []
-      return [{plan:other.plan, label:labelOf(p, other), matched}]
-    }) : []
-    const key = [JSON.stringify(item.plan), ...compatible.map(({plan}) => JSON.stringify(plan))].sort().join('\n')
-    if (used.has(key)) continue
-    used.add(key)
-    const metrics = compatible.length ? [label, ...compatible.map(metric => metric.label)] : undefined
-    const title = metrics?.join(' / ') ?? label
-    charts.push({id,type,title:dimension ? title + ' · ' + dimension : title,
-      points:metrics ? points.map(point => ({...point,extra:compatible.map(({matched}) => matched.get(point.label)!)})) : points,
-      metrics, dimension, unit:comparisons ? comparisons[0]?.unit : result.unit, basis:result.basis ?? undefined, timeGrain:result.timeGrain,
-      denominator:type === 'pie' || type === 'donut' ? result.denominator : undefined})
-    if (charts.length === 3) break
+function chartSeriesKey(plan: TableOperation) {
+  // Keep alternative views of one measure together, including different time grains and rankings.
+  const metric = plan.denominator || plan.op === 'count' ? plan.op : undefined
+  return JSON.stringify([plan.column, metric, plan.denominator, plan.ratioKind === 'quotient', [...groupingIds(plan.groupBy)].sort()])
+}
+
+function renderChart(p: Profile, executed: PlanResults, {plan:index, type:requested, series}: ModelChart, issue: Issue,
+  used: Set<string>, id = 'planned-' + index): Chart | undefined {
+  const item = executed[index]
+  if (!measurable(item)) {
+    if (!item) issue('semantic')
+    return
   }
-  return charts
+  const key = chartSeriesKey(item.plan)
+  if (used.has(key)) return
+  const {result} = item
+  const type = requested ?? result.allowedTypes?.[0]
+  if (!type || !result.allowedTypes?.includes(type)) {
+    issue('unsupported')
+    return
+  }
+  const sourcePoints = result.points
+  if (!sourcePoints || sourcePoints.length < 2) return
+  const comparisons = type === 'bar' && item.plan.op === 'planVsActual' ? result.comparisons : undefined
+  const label = comparisons ? 'Отклонение от плана' : labelOf(p, item)
+  const dimension = result.dimension
+  const points = comparisons ? comparisons.map(point => ({label:point.label,value:point.delta,
+    basis:point.basis + ' Факт ' + format(point.actual) + ' − план ' + format(point.plan) + ' = ' + format(point.delta) + '.'})) : sourcePoints
+  const seriesOperations = new Set([item.plan.op + key])
+  const compatible = !comparisons && (type === 'bar' || type === 'line') ? series.flatMap(id => {
+    const other = executed[id]
+    if (!measurable(other) || !other.result.allowedTypes?.includes(type)
+      || other.result.unit !== result.unit || (!result.unit && other.plan.column !== item.plan.column)
+      || (type === 'bar' && other.plan.op === 'planVsActual')
+      || JSON.stringify(groupingIds(other.plan.groupBy)) !== JSON.stringify(groupingIds(item.plan.groupBy))
+      || other.plan.grain !== item.plan.grain || JSON.stringify(other.plan.filters ?? []) !== JSON.stringify(item.plan.filters ?? [])
+      || other.result.points?.length !== points.length) return []
+    const seriesKey = chartSeriesKey(other.plan)
+    const operation = other.plan.op + seriesKey
+    if (used.has(seriesKey) || seriesOperations.has(operation)) return []
+    const matched = new Map(other.result.points.map(point => [point.label, point]))
+    if (matched.size !== points.length || new Set(points.map(point => point.label)).size !== points.length
+      || points.some(point => !matched.has(point.label))) return []
+    seriesOperations.add(operation)
+    return [{key:seriesKey, label:labelOf(p, other), matched}]
+  }) : []
+  used.add(key)
+  for (const metric of compatible) used.add(metric.key)
+  const metrics = compatible.length ? [label, ...compatible.map(metric => metric.label)] : undefined
+  const title = metrics?.join(' / ') ?? label
+  return {id,type,title:dimension ? title + ' · ' + dimension : title,
+    points:metrics ? points.map(point => ({...point,extra:compatible.map(({matched}) => matched.get(point.label)!)})) : points,
+    metrics, dimension, unit:comparisons ? comparisons[0]?.unit : result.unit, basis:result.basis ?? undefined, timeGrain:result.timeGrain,
+    denominator:type === 'pie' || type === 'donut' ? result.denominator : undefined}
 }
 
 function sentenceList(text = '') {
@@ -386,14 +386,29 @@ function structuredDashboard(p: Profile, semantics: TableSemantics, planned: Pla
     return verified
   })
   const verified = slots.flatMap(item => item ?? [])
-  let charts = renderCharts(p, planned, selection.charts, issue)
-  if (!charts.length) charts = renderCharts(p, planned, automaticCharts(planned, selection.claims), issue)
-  const backup = charts.length ? [] : fallbackChartPlans(p, semantics)
-  if (backup.length) charts = renderCharts(p, backup, automaticCharts(backup, []), issue)
+  const charts: Chart[] = []
+  const used = new Set<string>()
+  for (const candidate of [...selection.charts, ...automaticCharts(planned, selection.claims)]) {
+    const chart = renderChart(p, planned, candidate, issue, used)
+    if (chart) charts.push(chart)
+    if (charts.length === 3) break
+  }
+  const useBackupForSummary = !charts.length
+  const backup: Executed[] = []
+  if (charts.length < 3) {
+    for (const item of fallbackChartPlans(p, semantics, used)) {
+      const chart = renderChart(p, [item], {plan:0,series:[]}, issue, used, 'fallback-' + backup.length)
+      if (!chart) continue
+      backup.push(item)
+      charts.push(chart)
+      if (charts.length === 3) break
+    }
+  }
+  const summaryBackup = useBackupForSummary ? backup : []
   const measured = planned.filter(measurable)
-  const main = measured.find(item => item.plan.op !== 'count') ?? safeSingleMeasure(p, semantics) ?? backup[0] ?? measured[0]
+  const main = measured.find(item => item.plan.op !== 'count') ?? safeSingleMeasure(p, semantics) ?? summaryBackup[0] ?? measured[0]
   const summary = main && describe(p, main)
-  const support = main && (main.result.dailyFocus ? main : [...measured, ...backup].find(item =>
+  const support = main && (main.result.dailyFocus ? main : [...measured, ...summaryBackup].find(item =>
     item.result.dailyFocus && item.plan.op === main.plan.op && item.plan.column === main.plan.column
     && item.plan.denominator === main.plan.denominator && item.plan.ratioKind === main.plan.ratioKind
     && valueScope(p, item.plan) === valueScope(p, main.plan)))
@@ -490,33 +505,35 @@ function safeSingleMeasure(p: Profile, semantics: TableSemantics): Executed | un
   if (result.status === 'ok') return { plan, result }
 }
 
-function fallbackChartPlans(p: Profile, semantics: TableSemantics): Executed[] {
+function* fallbackChartPlans(p: Profile, semantics: TableSemantics, used: ReadonlySet<string>): Iterable<Executed> {
   const signals = tableSignals(p).columns
   const dimensions = p.columns.flatMap(({kind}, index) => {
     const {distinct} = signals[index]
-    return distinct > 1 && (kind === 'date' || kind === 'category' && distinct <= 30)
+    return distinct > 1 && (kind === 'date' || kind === 'category' && distinct <= 30 && semantics[index].role !== 'identifier')
       ? [{id:semantics[index].column, kind, distinct}] : []
-  }).sort((a,b) => Number(b.kind === 'date') - Number(a.kind === 'date') || b.distinct - a.distinct).slice(0, 2)
+  }).sort((a,b) => Number(b.kind === 'date') - Number(a.kind === 'date') || b.distinct - a.distinct).slice(0, 3)
+    .map(({id:groupBy, kind, distinct}): Pick<TableOperation, 'groupBy' | 'sort' | 'top'> => kind === 'category' && distinct > 12
+      ? {groupBy,sort:'value-desc',top:12} : {groupBy})
   const measures = semantics.filter(({column, role}) => p.columns[columnIndex(column)].kind === 'number'
     && !['identifier','category','date','unknown'].includes(role)).slice(0, 3)
-  const charts: Executed[] = []
-  for (const {id:groupBy, kind, distinct} of dimensions) {
-    const grouping: Pick<TableOperation, 'groupBy' | 'sort' | 'top'> = kind === 'category' && distinct > 12
-      ? {groupBy, sort:'value-desc', top:12} : {groupBy}
+  for (const grouping of dimensions) {
     for (const {column, role} of measures) {
       const op = role === 'additive' ? 'sum' : role === 'measurement' ? 'avg' : 'max'
       const plan: TableOperation = {op, column, ...grouping}
+      if (used.has(chartSeriesKey(plan))) continue
       const result = executeTableOperation(p, semantics, plan)
-      if (result.allowedTypes?.length && (result.points?.length ?? 0) >= 2 && result.comparableGroups !== false) charts.push({plan,result})
-      if (charts.length === 3) return charts
-    }
-    if (!charts.length) {
-      const plan: TableOperation = {op:'count', ...grouping}
-      const result = executeTableOperation(p, semantics, plan)
-      if (result.allowedTypes?.length && (result.points?.length ?? 0) >= 2 && result.comparableGroups !== false) charts.push({plan,result})
+      if (result.allowedTypes?.length) yield {plan,result}
     }
   }
-  return charts
+  if (used.size) return
+  for (const grouping of dimensions) {
+    const plan: TableOperation = {op:'count', ...grouping}
+    const result = executeTableOperation(p, semantics, plan)
+    if (result.allowedTypes?.length) {
+      yield {plan,result}
+      return
+    }
+  }
 }
 
 export async function analyze(p: Profile, choose: Choose, userContext?: string, issues: AnalysisIssues = {}): Promise<Dashboard & TableContext> {
@@ -563,10 +580,53 @@ const clarify = {
 }
 const resultStatus = {ok:'answer', missing:'no_information', unsupported:'unsupported', clarify:'clarify'} as const
 
+const analyticalAnswer = z.object({
+  text:z.string().trim().min(1).max(2000),
+  sources:z.array(z.object({row:z.number().int().positive(), columns:z.array(columnIdSchema).min(1).max(8)}).strict()).min(1).max(8),
+})
+const chatPlan = tableOperationSchema.extend({op:z.string().min(1).max(80), meaning:z.unknown().optional()})
+const chatOutput = z.union([
+  z.object({plan:chatPlan, semantics:modelSemantics.optional(), focus:z.enum(['highest','lowest']).optional(), fallback:analyticalAnswer.strict().optional()}).strict(),
+  analyticalAnswer.extend({status:z.literal('analytical')}).strict(),
+  z.object({status:z.enum(['no_information','off_topic','limited'])}).strict(),
+  z.object({status:z.literal('unsupported'), fallback:analyticalAnswer.strict().optional()}).strict(),
+  z.object({status:z.literal('clarify'), about:z.enum(['metric','category','period','unit','baseline']).optional(), fallback:analyticalAnswer.strict().optional()}).strict(),
+])
+
+function respondAnalytically(input: ReturnType<typeof tableInput>, answer: z.infer<typeof analyticalAnswer>): ChatResult {
+  const rows = new Map(input.dataRows)
+  const observedNumbers = new Set<string>()
+  const evidence = answer.sources.map(({row, columns}) => {
+    const record = rows.get(row)
+    if (!record) throw invalid()
+    const cells = [...new Set(columns)].map(id => {
+      const i = columnIndex(id)
+      const column = input.profiles[i]
+      if (!column) throw invalid()
+      const raw = record[i]
+      const value = raw && column.unit === '%' && !raw.endsWith('%') ? raw + '%' : raw
+      for (const token of [...numberLiterals(column.name), ...numberLiterals(value)]) observedNumbers.add(token)
+      return `«${column.name}» — ${value || 'нет значения'}`
+    })
+    return `Строка ${row}. ${cells.join('; ')}.`
+  }).join('\n')
+  const sampled = input.mode === 'SAMPLED_DATA'
+  const prefix = sampled ? 'По доступной выборке отчёта.\n' : ''
+  if (numberLiterals(answer.text).some(value => !observedNumbers.has(value))) {
+    const text = prefix + 'В отчёте подтверждаются следующие значения.\n' + evidence
+    return {status:'limited',text:text.length <= TEXT_LIMIT ? text : text.slice(0, TEXT_LIMIT - 1) + '…',basis:evidence}
+  }
+  return {status:sampled ? 'limited' : 'answer',text:prefix + answer.text,basis:evidence}
+}
+
 function answerFocus(p: Profile, plan: TableOperation, item: Executed, focus: 'highest' | 'lowest'): ChatResult & {referent?: TableOperation} {
   const {result} = item
-  if (result.comparableGroups === false) return {status:'clarify',text:'Уточните единую единицу измерения или валюту для сравнения групп.',basis:result.basis}
-  if (!plan.groupBy || !result.pointExtremes) throw invalid()
+  if (!result.pointExtremes) {
+    const detail = result.comparableGroups === false
+      ? 'Сравнение ограничено из-за различий в мерах или единицах.'
+      : 'Для сравнения групп доступен только общий результат по выбранным данным.'
+    return {status:'limited',text:detail + '\n' + result.text,basis:result.basis}
+  }
   const useGap = plan.op === 'planVsActual' && plan.sort === 'gap-desc'
   const comparison = useGap ? result.comparisonExtremes?.[focus] : undefined
   const ranked = result.pointExtremes[focus]
@@ -605,17 +665,30 @@ export async function answer(p: Profile, question: string, choose: Choose, histo
   const priorPlan = options.referent ? checkedPlan(p, options.referent) : undefined
   const semantics = options.semantics?.map(({column,role,uncertain,related}) => ({column,role,uncertain,related})) ?? []
   const data = {question,history:history.map(item => typeof item === 'string' ? {question:item} : item),priorPlan,semantics,domain:options.domain}
-  const output = chatOutput.safeParse(await choose(chatInstructions, tableInput(p, data, chatInstructions, chatInstructions)))
+  const input = tableInput(p, data, chatInstructions, chatInstructions)
+  const output = chatOutput.safeParse(await choose(chatInstructions, input))
   if (!output.success) throw invalid()
   const pick = output.data
+  const fallback = () => 'fallback' in pick && pick.fallback ? respondAnalytically(input, pick.fallback) : undefined
   if ('status' in pick) {
-    if (pick.status === 'clarify') return {status:'clarify',text:pick.about ? clarify[pick.about] : 'Уточните показатель, категорию и период.',basis:null}
+    if (pick.status === 'analytical') return respondAnalytically(input, pick)
+    if (pick.status === 'off_topic') return {status:'clarify',text:OFF_TOPIC,basis:null}
+    if (pick.status === 'limited') return {status:'limited',text:'В доступной выборке сведений по вопросу не найдено. Их наличие в полном отчёте не проверено.',basis:null}
     if (pick.status === 'no_information') return {status:'no_information',text:NO_INFORMATION,basis:null}
-    return {status:'unsupported',text:'В отчёте есть связанные сведения, но надёжный расчёт по этому вопросу недоступен.',basis:null}
+    if (pick.status === 'clarify') return fallback() ?? {status:'clarify',text:pick.about ? clarify[pick.about] : 'Уточните показатель, категорию и период.',basis:null}
+    return fallback() ?? {status:'unsupported',text:'В отчёте есть связанные сведения, но надёжный расчёт по этому вопросу недоступен.',basis:null}
   }
-  const plan = checkedPlan(p, pick.plan)
+  if (!validPlanColumns(p, pick.plan) || pick.semantics?.some(({column, related}) =>
+    !p.columns[columnIndex(column)] || (related && !p.columns[columnIndex(related)]))) throw invalid()
+  const parsedPlan = modelOperation.safeParse(pick.plan)
+  if (!parsedPlan.success) return fallback() ?? {status:'unsupported',text:'Запрошенный расчёт недоступен для этого отчёта.',basis:null}
+  const plan = parsedPlan.data
   const resolved = semanticsForQuestion(p, plan, options.semantics ?? [], pick.semantics ?? [])
   const result = executeTableOperation(p, resolved, plan)
+  if (result.status !== 'ok' || (pick.focus && !result.pointExtremes)) {
+    const analytical = fallback()
+    if (analytical) return analytical
+  }
   if (result.basis && result.warnings?.length) result.basis = [result.basis, ...result.warnings].join('\n')
   if (result.status === 'ok' && pick.focus) return answerFocus(p, plan, {plan,result}, pick.focus)
   return {status:resultStatus[result.status],text:result.text,basis:result.basis,...(result.status === 'ok' ? {referent:plan} : {})}

@@ -13,6 +13,8 @@
   "dependencies": {
     "csv-parse": "^7.0.3",
     "fast-xml-parser": "^5.12.1",
+    "framer-motion": "^15.0.2",
+    "lucide-react": "^1.91.0",
     "next": "16.5.1",
     "react": "^19.2.0",
     "react-dom": "^19.2.0",

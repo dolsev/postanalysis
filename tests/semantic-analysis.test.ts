@@ -35,7 +35,9 @@ it('вычисляет после семантического плана и с�
   expect(JSON.stringify(dashboard)).not.toContain('непроверенный комментарий модели')
   expect(dashboard.facts[0].basis).toContain('Числитель — 240, знаменатель — 300')
   expect(dashboard.facts[1].basis).toContain('Числитель — 15, знаменатель — 240')
-  expect(dashboard.charts?.map(chart => chart.type)).toEqual(['bar'])
+  expect(dashboard.charts?.map(chart => [chart.id,chart.type,chart.unit])).toEqual([
+    ['planned-2','bar','%'], ['fallback-0','bar','шт'], ['fallback-1','bar','шт'],
+  ])
   expect(dashboard.charts?.[0].points.map(({label,value}) => ({label,value}))).toEqual([
     {label:'Восток',value:12/90*100},{label:'Запад',value:3/150*100},
   ])
@@ -120,6 +122,7 @@ it('показывает дневное изменение рядом с мес�
     charts:[{plan:1,type:'line'}],
   }))
   expect(dashboard.chart?.points).toHaveLength(5)
+  expect(dashboard.charts).toHaveLength(1)
   expect(dashboard.narrative).toContain('«2026-04-25») выше на 86, чем «2026-04-24» (91 и 5)')
   expect(dashboard.facts[0].basis).toContain('116')
 })
@@ -147,7 +150,9 @@ it('разрешает отдельные итоги по валютам и не
   expect(grouped.text).toContain('А — 100 RUB')
   expect(grouped.text).toContain('Б — 50 USD')
   const focused = await answer(profile,'В каком узле выручка выше?',async () => ({plan,focus:'highest'}))
-  expect(focused).toMatchObject({status:'clarify'})
+  expect(focused).toMatchObject({status:'limited',text:expect.stringContaining('Сравнение ограничено')})
+  expect(focused.text).toContain('А — 100 RUB')
+  expect(focused.text).toContain('Б — 50 USD')
   expect(focused.referent).toBeUndefined()
 })
 

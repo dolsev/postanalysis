@@ -8,6 +8,7 @@ export const CELL_LIMIT = 250_000
 export const XLSX_EXPANDED_LIMIT = 16 * 1024 ** 2
 export const ZIP_ENTRY_LIMIT = 512
 export const NO_INFORMATION = 'В этом отчете нет такой информации'
+export const OFF_TOPIC = 'Я могу помочь с анализом загруженного отчёта. Задайте вопрос о его данных.'
 export type ChatStatus = 'answer' | 'clarify' | 'no_information' | 'unsupported' | 'limited'
 export type ChatResult = { status: ChatStatus; text: string; basis: string | null }
 export type ChatReply = ChatResult & { chatContext?: string }
