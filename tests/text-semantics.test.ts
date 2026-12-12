@@ -111,6 +111,37 @@ it('восстанавливает график из однозначных на
   expect(followup.chart?.points.map(({ value }) => value)).toEqual([1200, 1500])
 })
 
+it.each([2, 8])('показывает три независимых ряда с дословными основаниями при %d наблюдениях модели', async count => {
+  const series = [
+    {metric:'обработано',unit:'заявок',values:[40,70]},
+    {metric:'выдано',unit:'справок',values:[15,20]},
+    {metric:'принято',unit:'жалоб',values:[5,9]},
+    {metric:'подписано',unit:'договоров',values:[3,7]},
+  ]
+  const rows = series.flatMap(({metric,unit,values}) => values.map((value, i) => {
+    const period = i ? '13.02.2026' : '12.02.2026'
+    return {text:`${period} ${metric} ${value} ${unit}.`, metric, unit, period}
+  }))
+  const result = await textReport(rows.map(row => row.text).join('\n'), null, async () => ({
+    observations:rows.slice(0, count).map(({metric,unit,period}, i) => ({...actual,id:'n' + i,metric,unit,period})),
+  }))
+  expect(result.chart).toBe(result.charts?.[0])
+  expect(new Set(result.charts?.map(chart => chart.id)).size).toBe(3)
+  expect(result.charts?.map(({title,type,points}) => ({title,type,points}))).toEqual(series.slice(0, 3).map(({metric,values}, i) => ({
+    title:metric, type:'line', points:values.map((value, j) => ({label:j ? '2026-02-13' : '2026-02-12',value,basis:rows[2*i+j].text})),
+  })))
+})
+
+it('не создаёт второй график из одной фактической точки и плана', async () => {
+  const source = '12.02.2026 обработано 40 заявок.\n13.02.2026 обработано 70 заявок.\n'
+    + '12.02.2026 выдано 15 справок.\n13.02.2026 планируется выдать 20 справок.'
+  const rows = ['обработано','обработано','выдано','планируется выдать'].map((metric, i) => ({
+    ...actual,id:'n' + i,metric,unit:i < 2 ? 'заявок' : 'справок',period:i % 2 ? '13.02.2026' : '12.02.2026',
+  }))
+  const result = await textReport(source, null, async () => ({observations:rows}))
+  expect(result.charts?.map(chart => chart.title)).toEqual(['обработано'])
+})
+
 it('вычисляет долю только относительно проверенного целого и повторно использует снимок в чате', async () => {
   const { textContext } = await textReport(prose, null, async () => ({ quoteIds: ['s0'], observations }))
   const ask = vi.fn(async (_prompt: string, data: unknown) => {

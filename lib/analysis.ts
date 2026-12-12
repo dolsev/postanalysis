@@ -288,55 +288,60 @@ function resultsForModel(p: Profile, selection: Presentation & {domain?:string},
   return payload
 }
 
-function renderCharts(p: Profile, executed: PlanResults, selection: Presentation['charts'], issue: Issue) {
-  const charts: Chart[] = []
-  const used = new Set<string>()
-  for (const {plan:index, type:requested, series} of selection) {
-    const id = 'planned-' + index
-    if (charts.some(chart => chart.id === id)) continue
-    const item = executed[index]
-    if (!measurable(item)) {
-      if (!item) issue('semantic')
-      continue
-    }
-    const {result} = item
-    const type = requested ?? result.allowedTypes?.[0]
-    if (!type || !result.allowedTypes?.includes(type)) {
-      issue('unsupported')
-      continue
-    }
-    const sourcePoints = result.points
-    if (!sourcePoints) continue
-    const comparisons = type === 'bar' && item.plan.op === 'planVsActual' ? result.comparisons : undefined
-    const label = comparisons ? 'Отклонение от плана' : labelOf(p, item)
-    const dimension = result.dimension
-    const points = comparisons ? comparisons.map(point => ({label:point.label,value:point.delta,
-      basis:point.basis + ' Факт ' + format(point.actual) + ' − план ' + format(point.plan) + ' = ' + format(point.delta) + '.'})) : sourcePoints
-    const compatible = !comparisons && (type === 'bar' || type === 'line') ? [...new Set(series)].flatMap(id => {
-      const other = executed[id]
-      if (!other || id === index || !measurable(other) || !other.result.allowedTypes?.includes(type)
-        || other.result.unit !== result.unit || (!result.unit && other.plan.column !== item.plan.column)
-        || (type === 'bar' && other.plan.op === 'planVsActual')
-        || JSON.stringify(groupingIds(other.plan.groupBy)) !== JSON.stringify(groupingIds(item.plan.groupBy))
-        || other.plan.grain !== item.plan.grain || JSON.stringify(other.plan.filters ?? []) !== JSON.stringify(item.plan.filters ?? [])
-        || other.result.points?.length !== points.length) return []
-      const matched = new Map(other.result.points.map(point => [point.label, point]))
-      if (matched.size !== points.length || new Set(points.map(point => point.label)).size !== points.length
-        || points.some(point => !matched.has(point.label))) return []
-      return [{plan:other.plan, label:labelOf(p, other), matched}]
-    }) : []
-    const key = [JSON.stringify(item.plan), ...compatible.map(({plan}) => JSON.stringify(plan))].sort().join('\n')
-    if (used.has(key)) continue
-    used.add(key)
-    const metrics = compatible.length ? [label, ...compatible.map(metric => metric.label)] : undefined
-    const title = metrics?.join(' / ') ?? label
-    charts.push({id,type,title:dimension ? title + ' · ' + dimension : title,
-      points:metrics ? points.map(point => ({...point,extra:compatible.map(({matched}) => matched.get(point.label)!)})) : points,
-      metrics, dimension, unit:comparisons ? comparisons[0]?.unit : result.unit, basis:result.basis ?? undefined, timeGrain:result.timeGrain,
-      denominator:type === 'pie' || type === 'donut' ? result.denominator : undefined})
-    if (charts.length === 3) break
+function chartSeriesKey(plan: TableOperation) {
+  // Keep alternative views of one measure together, including different time grains and rankings.
+  const metric = plan.denominator || plan.op === 'count' ? plan.op : undefined
+  return JSON.stringify([plan.column, metric, plan.denominator, plan.ratioKind === 'quotient', [...groupingIds(plan.groupBy)].sort()])
+}
+
+function renderChart(p: Profile, executed: PlanResults, {plan:index, type:requested, series}: ModelChart, issue: Issue,
+  used: Set<string>, id = 'planned-' + index): Chart | undefined {
+  const item = executed[index]
+  if (!measurable(item)) {
+    if (!item) issue('semantic')
+    return
   }
-  return charts
+  const key = chartSeriesKey(item.plan)
+  if (used.has(key)) return
+  const {result} = item
+  const type = requested ?? result.allowedTypes?.[0]
+  if (!type || !result.allowedTypes?.includes(type)) {
+    issue('unsupported')
+    return
+  }
+  const sourcePoints = result.points
+  if (!sourcePoints || sourcePoints.length < 2) return
+  const comparisons = type === 'bar' && item.plan.op === 'planVsActual' ? result.comparisons : undefined
+  const label = comparisons ? 'Отклонение от плана' : labelOf(p, item)
+  const dimension = result.dimension
+  const points = comparisons ? comparisons.map(point => ({label:point.label,value:point.delta,
+    basis:point.basis + ' Факт ' + format(point.actual) + ' − план ' + format(point.plan) + ' = ' + format(point.delta) + '.'})) : sourcePoints
+  const seriesOperations = new Set([item.plan.op + key])
+  const compatible = !comparisons && (type === 'bar' || type === 'line') ? series.flatMap(id => {
+    const other = executed[id]
+    if (!measurable(other) || !other.result.allowedTypes?.includes(type)
+      || other.result.unit !== result.unit || (!result.unit && other.plan.column !== item.plan.column)
+      || (type === 'bar' && other.plan.op === 'planVsActual')
+      || JSON.stringify(groupingIds(other.plan.groupBy)) !== JSON.stringify(groupingIds(item.plan.groupBy))
+      || other.plan.grain !== item.plan.grain || JSON.stringify(other.plan.filters ?? []) !== JSON.stringify(item.plan.filters ?? [])
+      || other.result.points?.length !== points.length) return []
+    const seriesKey = chartSeriesKey(other.plan)
+    const operation = other.plan.op + seriesKey
+    if (used.has(seriesKey) || seriesOperations.has(operation)) return []
+    const matched = new Map(other.result.points.map(point => [point.label, point]))
+    if (matched.size !== points.length || new Set(points.map(point => point.label)).size !== points.length
+      || points.some(point => !matched.has(point.label))) return []
+    seriesOperations.add(operation)
+    return [{key:seriesKey, label:labelOf(p, other), matched}]
+  }) : []
+  used.add(key)
+  for (const metric of compatible) used.add(metric.key)
+  const metrics = compatible.length ? [label, ...compatible.map(metric => metric.label)] : undefined
+  const title = metrics?.join(' / ') ?? label
+  return {id,type,title:dimension ? title + ' · ' + dimension : title,
+    points:metrics ? points.map(point => ({...point,extra:compatible.map(({matched}) => matched.get(point.label)!)})) : points,
+    metrics, dimension, unit:comparisons ? comparisons[0]?.unit : result.unit, basis:result.basis ?? undefined, timeGrain:result.timeGrain,
+    denominator:type === 'pie' || type === 'donut' ? result.denominator : undefined}
 }
 
 function sentenceList(text = '') {
@@ -381,14 +386,29 @@ function structuredDashboard(p: Profile, semantics: TableSemantics, planned: Pla
     return verified
   })
   const verified = slots.flatMap(item => item ?? [])
-  let charts = renderCharts(p, planned, selection.charts, issue)
-  if (!charts.length) charts = renderCharts(p, planned, automaticCharts(planned, selection.claims), issue)
-  const backup = charts.length ? [] : fallbackChartPlans(p, semantics)
-  if (backup.length) charts = renderCharts(p, backup, automaticCharts(backup, []), issue)
+  const charts: Chart[] = []
+  const used = new Set<string>()
+  for (const candidate of [...selection.charts, ...automaticCharts(planned, selection.claims)]) {
+    const chart = renderChart(p, planned, candidate, issue, used)
+    if (chart) charts.push(chart)
+    if (charts.length === 3) break
+  }
+  const useBackupForSummary = !charts.length
+  const backup: Executed[] = []
+  if (charts.length < 3) {
+    for (const item of fallbackChartPlans(p, semantics, used)) {
+      const chart = renderChart(p, [item], {plan:0,series:[]}, issue, used, 'fallback-' + backup.length)
+      if (!chart) continue
+      backup.push(item)
+      charts.push(chart)
+      if (charts.length === 3) break
+    }
+  }
+  const summaryBackup = useBackupForSummary ? backup : []
   const measured = planned.filter(measurable)
-  const main = measured.find(item => item.plan.op !== 'count') ?? safeSingleMeasure(p, semantics) ?? backup[0] ?? measured[0]
+  const main = measured.find(item => item.plan.op !== 'count') ?? safeSingleMeasure(p, semantics) ?? summaryBackup[0] ?? measured[0]
   const summary = main && describe(p, main)
-  const support = main && (main.result.dailyFocus ? main : [...measured, ...backup].find(item =>
+  const support = main && (main.result.dailyFocus ? main : [...measured, ...summaryBackup].find(item =>
     item.result.dailyFocus && item.plan.op === main.plan.op && item.plan.column === main.plan.column
     && item.plan.denominator === main.plan.denominator && item.plan.ratioKind === main.plan.ratioKind
     && valueScope(p, item.plan) === valueScope(p, main.plan)))
@@ -485,33 +505,35 @@ function safeSingleMeasure(p: Profile, semantics: TableSemantics): Executed | un
   if (result.status === 'ok') return { plan, result }
 }
 
-function fallbackChartPlans(p: Profile, semantics: TableSemantics): Executed[] {
+function* fallbackChartPlans(p: Profile, semantics: TableSemantics, used: ReadonlySet<string>): Iterable<Executed> {
   const signals = tableSignals(p).columns
   const dimensions = p.columns.flatMap(({kind}, index) => {
     const {distinct} = signals[index]
-    return distinct > 1 && (kind === 'date' || kind === 'category' && distinct <= 30)
+    return distinct > 1 && (kind === 'date' || kind === 'category' && distinct <= 30 && semantics[index].role !== 'identifier')
       ? [{id:semantics[index].column, kind, distinct}] : []
-  }).sort((a,b) => Number(b.kind === 'date') - Number(a.kind === 'date') || b.distinct - a.distinct).slice(0, 2)
+  }).sort((a,b) => Number(b.kind === 'date') - Number(a.kind === 'date') || b.distinct - a.distinct).slice(0, 3)
+    .map(({id:groupBy, kind, distinct}): Pick<TableOperation, 'groupBy' | 'sort' | 'top'> => kind === 'category' && distinct > 12
+      ? {groupBy,sort:'value-desc',top:12} : {groupBy})
   const measures = semantics.filter(({column, role}) => p.columns[columnIndex(column)].kind === 'number'
     && !['identifier','category','date','unknown'].includes(role)).slice(0, 3)
-  const charts: Executed[] = []
-  for (const {id:groupBy, kind, distinct} of dimensions) {
-    const grouping: Pick<TableOperation, 'groupBy' | 'sort' | 'top'> = kind === 'category' && distinct > 12
-      ? {groupBy, sort:'value-desc', top:12} : {groupBy}
+  for (const grouping of dimensions) {
     for (const {column, role} of measures) {
       const op = role === 'additive' ? 'sum' : role === 'measurement' ? 'avg' : 'max'
       const plan: TableOperation = {op, column, ...grouping}
+      if (used.has(chartSeriesKey(plan))) continue
       const result = executeTableOperation(p, semantics, plan)
-      if (result.allowedTypes?.length && (result.points?.length ?? 0) >= 2 && result.comparableGroups !== false) charts.push({plan,result})
-      if (charts.length === 3) return charts
-    }
-    if (!charts.length) {
-      const plan: TableOperation = {op:'count', ...grouping}
-      const result = executeTableOperation(p, semantics, plan)
-      if (result.allowedTypes?.length && (result.points?.length ?? 0) >= 2 && result.comparableGroups !== false) charts.push({plan,result})
+      if (result.allowedTypes?.length) yield {plan,result}
     }
   }
-  return charts
+  if (used.size) return
+  for (const grouping of dimensions) {
+    const plan: TableOperation = {op:'count', ...grouping}
+    const result = executeTableOperation(p, semantics, plan)
+    if (result.allowedTypes?.length) {
+      yield {plan,result}
+      return
+    }
+  }
 }
 
 export async function analyze(p: Profile, choose: Choose, userContext?: string, issues: AnalysisIssues = {}): Promise<Dashboard & TableContext> {
