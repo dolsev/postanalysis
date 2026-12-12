@@ -54,8 +54,10 @@ const modelResponse = z.object({
   domain:z.unknown().optional(), semantics:z.unknown().optional(), plans:z.unknown().optional(), claims:z.unknown().optional(),
   charts:z.unknown().optional(), hero:z.unknown().optional(), questions:z.unknown().optional(),
 })
+const chatText = z.string().trim().min(1).max(2000)
 const chatOutput = z.union([
-  z.object({plan:modelOperation, semantics:modelSemantics.optional(), focus:z.enum(['highest','lowest']).optional()}).strict(),
+  z.object({plan:modelOperation, semantics:modelSemantics.optional(), focus:z.enum(['highest','lowest']).optional(), text:chatText.optional()}).strict(),
+  z.object({text:chatText}).strict(),
   z.object({status:z.enum(['no_information','unsupported'])}).strict(),
   z.object({status:z.literal('clarify'), about:z.enum(['metric','category','period','unit','baseline']).optional()}).strict(),
 ])
@@ -561,12 +563,14 @@ const clarify = {
   unit:'Уточните единицу измерения нужного показателя.',
   baseline:'Уточните, с какой базой нужно сравнить значение.',
 }
-const resultStatus = {ok:'answer', missing:'no_information', unsupported:'unsupported', clarify:'clarify'} as const
+function groupReply(result: Executed['result'], status: 'answer' | 'limited'): ChatResult {
+  return {status,text:'Сравнение ограничено из-за различий в мерах или единицах.\n' + result.text,basis:result.basis}
+}
 
 function answerFocus(p: Profile, plan: TableOperation, item: Executed, focus: 'highest' | 'lowest'): ChatResult & {referent?: TableOperation} {
   const {result} = item
-  if (result.comparableGroups === false) return {status:'clarify',text:'Уточните единую единицу измерения или валюту для сравнения групп.',basis:result.basis}
-  if (!plan.groupBy || !result.pointExtremes) throw invalid()
+  if (result.comparableGroups === false) return groupReply(result, 'limited')
+  if (!plan.groupBy || !result.pointExtremes) return {status:'limited',text:'Доступен результат по выборке.\n' + result.text,basis:result.basis}
   const useGap = plan.op === 'planVsActual' && plan.sort === 'gap-desc'
   const comparison = useGap ? result.comparisonExtremes?.[focus] : undefined
   const ranked = result.pointExtremes[focus]
@@ -601,22 +605,48 @@ function semanticsForQuestion(p: Profile, plan: TableOperation, prior: TableSema
   return validateTableSemantics(p, [...working.values()])
 }
 
+function partialTableCalculation(p: Profile, semantics: TableSemantics, plan: TableOperation, result: Executed['result'], text?: string): ChatResult {
+  const found = [...new Set([plan.column, plan.denominator])].flatMap(column => {
+    if (!column) return []
+    const partial = executeTableOperation(p, semantics, {
+      op: 'max', column, filters: plan.filters, groupBy: plan.groupBy, top: plan.groupBy ? 6 : undefined,
+    }, {chatMode:true})
+    return partial.status === 'ok' ? [partial] : []
+  })
+  const basis = [...new Set([result.basis, ...found.flatMap(item => [item.basis, ...(item.warnings ?? [])]), ...(result.warnings ?? [])].filter(Boolean))]
+  return {status:'limited',text:[result.text, text, ...(found.length ? ['Доступные значения по той же выборке:', ...found.map(item => item.points
+    ? item.label + '\n' + item.text : item.text)] : [])].filter(Boolean).join('\n'),basis:basis.join('\n') || null}
+}
+
 export async function answer(p: Profile, question: string, choose: Choose, history: (ChatHistoryEntry | string)[] = [], options: TableChatOptions = {}): Promise<ChatResult & {referent?: TableOperation}> {
   const priorPlan = options.referent ? checkedPlan(p, options.referent) : undefined
   const semantics = options.semantics?.map(({column,role,uncertain,related}) => ({column,role,uncertain,related})) ?? []
   const data = {question,history:history.map(item => typeof item === 'string' ? {question:item} : item),priorPlan,semantics,domain:options.domain}
-  const output = chatOutput.safeParse(await choose(chatInstructions, tableInput(p, data, chatInstructions, chatInstructions)))
-  if (!output.success) throw invalid()
+  const input = tableInput(p, data, chatInstructions, chatInstructions)
+  let raw: unknown
+  try { raw = await choose(chatInstructions, input) }
+  catch (error) {
+    if (!(error instanceof ReportError) || !['model_response', 'model_json'].includes(error.code)) throw error
+  }
+  const output = chatOutput.safeParse(raw)
+  const columns = () => ' В отчёте доступны столбцы «' + p.headers.slice(0, 6).join('», «') + '».'
+  if (!output.success) return {status:'limited',text:'Не удалось определить расчёт по вопросу.' + columns(),basis:null}
   const pick = output.data
   if ('status' in pick) {
-    if (pick.status === 'clarify') return {status:'clarify',text:pick.about ? clarify[pick.about] : 'Уточните показатель, категорию и период.',basis:null}
-    if (pick.status === 'no_information') return {status:'no_information',text:NO_INFORMATION,basis:null}
-    return {status:'unsupported',text:'В отчёте есть связанные сведения, но надёжный расчёт по этому вопросу недоступен.',basis:null}
+    if (pick.status === 'no_information') return input.mode === 'FULL_DATA'
+      ? {status:'no_information',text:NO_INFORMATION,basis:null}
+      : {status:'limited',text:'В переданной модели выборке сведений по вопросу не найдено. Их наличие в полном отчёте не проверено.',basis:null}
+    const detail = pick.status === 'clarify' && pick.about ? clarify[pick.about] : 'Для ответа не удалось подобрать надёжный расчёт.'
+    return {status:'limited',text:detail + columns(),basis:null}
   }
+  if (!('plan' in pick)) return {status:'answer',text:pick.text,basis:null}
   const plan = checkedPlan(p, pick.plan)
   const resolved = semanticsForQuestion(p, plan, options.semantics ?? [], pick.semantics ?? [])
-  const result = executeTableOperation(p, resolved, plan)
+  const result = executeTableOperation(p, resolved, plan, {chatMode:true})
+  if (result.status === 'missing') return {status:'no_information',text:NO_INFORMATION,basis:null}
+  if (result.status !== 'ok') return partialTableCalculation(p, resolved, plan, result, pick.text)
   if (result.basis && result.warnings?.length) result.basis = [result.basis, ...result.warnings].join('\n')
-  if (result.status === 'ok' && pick.focus) return answerFocus(p, plan, {plan,result}, pick.focus)
-  return {status:resultStatus[result.status],text:result.text,basis:result.basis,...(result.status === 'ok' ? {referent:plan} : {})}
+  if (pick.focus) return answerFocus(p, plan, {plan,result}, pick.focus)
+  if (result.comparableGroups === false) return {...groupReply(result, 'answer'),referent:plan}
+  return {status:'answer',text:result.text,basis:result.basis,referent:plan}
 }

@@ -394,6 +394,6 @@ it('определяет максимум явно размеченного пр
   const roles = [{column:'c1',role:'rate',uncertain:true}] as const
   const result = await answer(profile,'Максимальная доля потерь?',async () => ({plan:{op:'max',column:'c1'}}),[],{semantics:[...roles]})
   expect(result).toMatchObject({status:'answer',text:expect.stringContaining('16%'),basis:expect.stringContaining('Исходные строки')})
-  const unsupported = await answer(profile,'Суммарная доля потерь?',async () => ({plan:{op:'sum',column:'c1'}}),[],{semantics:[...roles]})
-  expect(unsupported.status).toBe('unsupported')
+  const partial = await answer(profile,'Суммарная доля потерь?',async () => ({plan:{op:'sum',column:'c1'}}),[],{semantics:[...roles]})
+  expect(partial).toMatchObject({status:'limited',text:expect.stringContaining('Максимум · Доля потерь, % — 16%')})
 })

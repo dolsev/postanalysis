@@ -126,8 +126,8 @@ const unsupported = (text: string, failure: Problem['failure'] = 'unsupported'):
 const clarify = (text: string): Problem => ({ status: 'clarify', text, basis: null, failure: 'semantic' })
 const missing = (): Problem => ({ status: 'missing', text: NO_INFORMATION, basis: null })
 const isSafe = (value: number) => Number.isSafeInteger(Math.trunc(value))
-const canAdd = (column: TableSemantic) => ['additive', 'plan', 'actual'].includes(column.role)
-  || (column.role === 'unknown' && column.uncertain)
+const canAdd = (column: TableSemantic, chatMode = false) => ['additive', 'plan', 'actual'].includes(column.role)
+  || (column.role === 'unknown' && (chatMode || column.uncertain))
 const numericRole = (column: TableSemantic) => !['identifier', 'category', 'date'].includes(column.role)
 const grainOrder: PeriodGrain[] = ['day', 'month', 'quarter', 'year']
 const tableOpLabels = {
@@ -140,9 +140,11 @@ function countPeriods(rows: SelectedRows, index: number) {
   return new Set(rows.map(({row}) => periodOf(row[index])?.label).filter(Boolean)).size
 }
 
-function scopeProblem(p: Profile, rows: SelectedRows): Problem | undefined {
-  if (rows.length > 1 && mixedMeasures(p, rows).length)
-    return clarify('Уточните показатель и единицу измерения: выбранные строки содержат разные меры.')
+function scopeProblem(p: Profile, rows: SelectedRows, chatWarnings?: Set<string>): Problem | undefined {
+  if (rows.length > 1 && mixedMeasures(p, rows).length) {
+    if (!chatWarnings) return clarify('Уточните показатель и единицу измерения: выбранные строки содержат разные меры.')
+    chatWarnings.add('В выборке есть разные меры или единицы измерения. Интерпретируйте расчёт с осторожностью.')
+  }
 }
 
 function mixedMeasures(p: Profile, rows: SelectedRows) {
@@ -182,20 +184,24 @@ function snapshotPeriod(p: Profile, semantics: TableSemantics, rows: SelectedRow
   return entities.size === rows.length ? period.label : undefined
 }
 
-function measure(p: Profile, semantics: TableSemantics, plan: TableOperation, rows: SelectedRows, index: number, pairedIndex: number, baseline?: Baseline): Measured | Problem {
+function measure(p: Profile, semantics: TableSemantics, plan: TableOperation, rows: SelectedRows, index: number, pairedIndex: number, baseline?: Baseline, chatWarnings?: Set<string>): Measured | Problem {
   if (plan.op === 'count') {
     const used = index < 0 ? rows : rows.filter(({ row }) => row[index] !== '')
     return { value: used.length, used }
   }
   if (!rows.length) return missing()
-  const issue = scopeProblem(p, rows)
+  const issue = scopeProblem(p, rows, chatWarnings)
   if (issue) return issue
   const used = rows.filter(({ row }) => row[index] !== '')
   if (!used.length) return missing()
   if (pairedIndex >= 0) {
     const pairs = used.filter(({ row }) => row[pairedIndex] !== '')
-    if (!pairs.length) return missing()
-    if (pairs.length !== rows.length) return clarify('В части строк отсутствует значение или знаменатель. Уточните фильтр для сопоставимых строк.')
+    if (!pairs.length) return chatWarnings
+      ? unsupported('В выборке нет строк с двумя заполненными показателями.', 'calculation') : missing()
+    if (pairs.length !== rows.length) {
+      if (!chatWarnings) return clarify('В части строк отсутствует значение или знаменатель. Уточните фильтр для сопоставимых строк.')
+      chatWarnings.add('Расчёт выполнен только по строкам с заполненными парами значений.')
+    }
     const values = pairs.map(({ row }) => [numberOf(row[index])!, numberOf(row[pairedIndex])!])
     const weighted = plan.op === 'weightedAvg'
     const quotient = plan.ratioKind === 'quotient'
@@ -215,17 +221,21 @@ function measure(p: Profile, semantics: TableSemantics, plan: TableOperation, ro
   let snapshotDate: string | undefined
   if (plan.op === 'sum' && semantics[index].role === 'snapshot') {
     snapshotDate = snapshotPeriod(p, semantics, rows, plan)
-    if (!snapshotDate || used.length !== rows.length)
-      return clarify('Для суммы остатков выберите одну дату и строки с однозначным ключом и полными значениями.')
+    if (!snapshotDate || used.length !== rows.length) {
+      if (!chatWarnings) return clarify('Для суммы остатков выберите одну дату и строки с однозначным ключом и полными значениями.')
+      chatWarnings.add('Сумма включает доступные остатки. Единая дата, полнота значений или уникальность записей не подтверждены.')
+    }
   }
   const value = aggregate(used, index, plan.op)
   if (value === null || !isSafe(value)) return unsupported('Результат выходит за допустимый диапазон.', 'calculation')
   if (!baseline) return { value, used, snapshotDate,
     formula: plan.op === 'stddev' ? 'корень из среднего квадрата отклонений от среднего (по всей выборке)' : undefined }
-  const baselineIssue = plan.op === 'share' ? baseline.issue : scopeProblem(p, [...rows, ...baseline.rows])
+  const baselineIssue = plan.op === 'share' ? baseline.issue : scopeProblem(p, [...rows, ...baseline.rows], chatWarnings)
   if (baselineIssue) return baselineIssue
-  if (!canAdd(semantics[index]) && (rows.length !== 1 || baseline.rows.length !== 1))
-    return clarify('Для сравнения неаддитивной меры укажите по одному наблюдению в текущей и базовой выборках.')
+  if (!canAdd(semantics[index], !!chatWarnings) && (rows.length !== 1 || baseline.rows.length !== 1)) {
+    if (!chatWarnings) return clarify('Для сравнения неаддитивной меры укажите по одному наблюдению в текущей и базовой выборках.')
+    chatWarnings.add('В сравнении использованы суммы наблюдений по неаддитивному показателю.')
+  }
   const denominator = baseline.total
   if (denominator === null) return unsupported('Базовое значение отсутствует или непригодно для расчёта.', 'calculation')
   if (denominator === 0 && plan.op !== 'difference') return unsupported('Расчёт невозможен: знаменатель равен нулю.', 'calculation')
@@ -236,9 +246,14 @@ function measure(p: Profile, semantics: TableSemantics, plan: TableOperation, ro
     if (rows.some(row => !baseline.indexes.has(row.index)) || baseline.hasNegative)
       return unsupported('Для доли нужны неотрицательные значения и выборка, входящая в знаменатель.')
   } else {
-    if (rows.some(row => baseline.indexes.has(row.index))) return clarify('Текущая и базовая выборки пересекаются. Уточните периоды сравнения.')
-    if (baseline.periods.some(({index,count}) => countPeriods(used,index) !== count))
-      return clarify('Текущая и базовая выборки содержат разное число наблюдаемых периодов. Выберите сопоставимый охват.')
+    if (rows.some(row => baseline.indexes.has(row.index))) {
+      if (!chatWarnings) return clarify('Текущая и базовая выборки пересекаются. Уточните периоды сравнения.')
+      chatWarnings.add('Текущая и базовая выборки пересекаются.')
+    }
+    if (baseline.periods.some(({index,count}) => countPeriods(used,index) !== count)) {
+      if (!chatWarnings) return clarify('Текущая и базовая выборки содержат разное число наблюдаемых периодов. Выберите сопоставимый охват.')
+      chatWarnings.add('Текущая и базовая выборки охватывают разное число наблюдаемых периодов.')
+    }
   }
   const change = plan.op === 'change'
   if (plan.op === 'difference') return { value: value - denominator, used, details: { numerator: value, denominator, delta: value - denominator },
@@ -285,7 +300,7 @@ function largestDailyChange(groups: GroupMeasurement[], toPoint: (group: GroupMe
   return { points: days.slice(start, start + 31).map(toPoint), point: toPoint(days[selected]), previous: toPoint(days[selected - 1]) }
 }
 
-export function executeTableOperation(p: Profile, semantics: TableSemantics, plan: TableOperation): TableResult {
+export function executeTableOperation(p: Profile, semantics: TableSemantics, plan: TableOperation, { chatMode = false } = {}): TableResult {
   const index = plan.column ? columnIndex(plan.column) : -1
   const pairedIndex = plan.denominator ? columnIndex(plan.denominator) : -1
   const groupIndices = groupingIds(plan.groupBy).map(columnIndex)
@@ -293,11 +308,13 @@ export function executeTableOperation(p: Profile, semantics: TableSemantics, pla
   const column = semantics[index]
   const paired = semantics[pairedIndex]
   const group = semantics[groupIndex]
+  const dates = groupIndices.filter(i => semantics[i]
+    && (semantics[i].role === 'date' || (chatMode && tableSignals(p).columns[i].grains.length > 0)))
   const pairedOperation = ['ratio', 'planVsActual', 'weightedAvg'].includes(plan.op)
   const baselineOperation = ['share', 'change', 'difference'].includes(plan.op)
   if (((plan.column || plan.op !== 'count') && !column) || groupIndices.some(i => !semantics[i]) || (plan.denominator && !paired)
     || pairedOperation !== !!paired || baselineOperation !== (plan.baselineFilters !== undefined)
-    || (baselineOperation && group && plan.op !== 'share') || (plan.grain && !groupIndices.some(i => semantics[i].role === 'date'))
+    || (baselineOperation && group && plan.op !== 'share') || (plan.grain && !dates.length)
     || (plan.sort === 'gap-desc' && plan.op !== 'planVsActual') || ((plan.top || plan.sort) && !group)
     || (plan.ratioKind && plan.op !== 'ratio'))
     return unsupported('Параметры расчёта не согласованы с таблицей.', 'semantic')
@@ -305,27 +322,45 @@ export function executeTableOperation(p: Profile, semantics: TableSemantics, pla
     if (p.columns[index].kind !== 'number') return unsupported('Выбранный столбец не содержит сопоставимых числовых значений.', 'semantic')
     if (!numericRole(column)) return unsupported('Операция недоступна для выбранного столбца.', 'semantic')
     const snapshotSum = plan.op === 'sum' && column.role === 'snapshot'
-    if (['sum', 'avg', 'share'].includes(plan.op) && !canAdd(column)
+    if (['sum', 'avg', 'share'].includes(plan.op) && !canAdd(column, chatMode)
       && !snapshotSum && !(plan.op === 'avg' && column.role === 'measurement'))
       return unsupported('Показатель требует другого способа агрегации или проверенного знаменателя.', 'semantic')
   }
+  const warnings = new Set<string>()
+  const chatWarnings = chatMode ? new Set<string>() : undefined
   if (paired) {
     const comparable = column.unit?.toLowerCase() === paired.unit?.toLowerCase()
     const compatible = plan.op === 'weightedAvg' || (plan.ratioKind === 'quotient' ? Boolean(column.unit && paired.unit) : comparable)
-    if (!compatible || !numericRole(paired) || p.columns[pairedIndex].kind !== 'number' || index === pairedIndex)
+    const unknownUnit = !column.unit || !paired.unit
+    if ((!compatible && !(chatMode && unknownUnit)) || !numericRole(paired) || p.columns[pairedIndex].kind !== 'number' || index === pairedIndex)
       return unsupported('Столбцы или единицы выбранных показателей не позволяют выполнить расчёт.', 'semantic')
+    if (unknownUnit && plan.op !== 'weightedAvg')
+      chatWarnings?.add('Единицы измерения одной или обеих мер не распознаны.')
   }
-  if (groupIndices.some(i => !semantics[i].uncertain && !['category', 'date', 'identifier'].includes(semantics[i].role)))
-    return clarify('Уточните категорию или период группировки.')
+  if (groupIndices.some(i => !semantics[i].uncertain && !['category', 'date', 'identifier'].includes(semantics[i].role))) {
+    if (!chatMode) return clarify('Уточните категорию или период группировки.')
+    warnings.add('Группы сформированы по исходным значениям столбца без подтверждённой роли.')
+  }
   const metadata = tableSignals(p)
-  const warnings = new Set<string>()
   for (const i of new Set([index, pairedIndex, ...groupIndices])) {
-    if (semantics[i]?.uncertain) warnings.add('Смысл или единица столбца «' + p.headers[i] + '» требуют уточнения.')
+    if (semantics[i]?.uncertain || (chatMode && semantics[i]?.role === 'unknown'))
+      warnings.add('Смысл или единица столбца «' + p.headers[i] + '» требуют уточнения.')
   }
-  const withWarnings = (result: TableResult): TableResult => warnings.size ? { ...result, warnings: [...warnings] } : result
-  const selectRows = (filters: NonNullable<TableOperation['filters']>) => {
+  const withWarnings = (result: TableResult): TableResult => {
+    const notes = [...(chatWarnings ?? [])]
+    return warnings.size || notes.length ? { ...result, warnings: [...warnings, ...notes],
+      text: result.status === 'ok' && notes.length ? [result.text, ...notes].join('\n') : result.text } : result
+  }
+  let excludedValues: SelectedRows = []
+  const selectRows = (filters: NonNullable<TableOperation['filters']>, isBaseline = false) => {
     const selected = matching(p, filters)
     const detail = selected.filter(row => !metadata.totals.has(row.index))
+    if (chatMode && !detail.length && selected.length === 1 && plan.op !== 'count') {
+      chatWarnings?.add('Использована единственная итоговая строка выбранного разреза.')
+      return selected
+    }
+    if (chatMode && !isBaseline && index >= 0)
+      excludedValues = selected.filter(({row, index: rowIndex}) => metadata.totals.has(rowIndex) && row[index] !== '')
     if (detail.length < selected.length) warnings.add('Итоговые строки исключены из расчёта.')
     if (metadata.columns.some((column, i) => column.scenarioDimension && !groupIndices.includes(i)
       && new Set(detail.map(({ row }) => row[i].trim().toLowerCase()).filter(Boolean)).size > 1))
@@ -344,13 +379,13 @@ export function executeTableOperation(p: Profile, semantics: TableSemantics, pla
   try {
     rows = selectRows(filters)
     if (baselineOperation) {
-      const base = selectRows(baselineFilters)
+      const base = selectRows(baselineFilters, true)
       const used = base.filter(({ row }) => row[index] !== '')
       const compared = groupingIds(plan.groupBy).concat([...filters, ...baselineFilters].map(filter => filter.column))
       const periods = plan.op === 'share' ? [] : [...new Set(compared.map(columnIndex))].flatMap(index =>
         metadata.columns[index]?.grains.length ? [{index,count:countPeriods(used,index)}] : [])
       baseline = { rows:base, used, indexes:new Set(base.map(row => row.index)), total:aggregate(used, index, 'sum'),
-        issue:scopeProblem(p, base), hasNegative:used.some(({ row }) => numberOf(row[index])! < 0), periods }
+        issue:scopeProblem(p, base, chatWarnings), hasNegative:used.some(({ row }) => numberOf(row[index])! < 0), periods }
     }
   } catch (error) {
     if (!(error instanceof ReportError)) throw error
@@ -360,7 +395,7 @@ export function executeTableOperation(p: Profile, semantics: TableSemantics, pla
   const label = plan.op === 'count' && !column ? operationLabel
     : (plan.op === 'count' ? 'Непустые значения' : operationLabel) + ' · ' + p.headers[index] + (paired ? ' / ' + p.headers[pairedIndex] : '')
   const sourceUnit = plan.op === 'count' ? undefined : metadata.columns[index]?.unit ?? scopeCurrency(p, rows, index)
-  const unit = plan.ratioKind === 'quotient' ? sourceUnit + ' / ' + paired.unit
+  const unit = plan.ratioKind === 'quotient' ? (chatMode && (!sourceUnit || !paired.unit) ? undefined : sourceUnit + ' / ' + paired.unit)
     : plan.op === 'difference' && sourceUnit === '%' ? 'п. п.'
     : (baselineOperation && plan.op !== 'difference') || plan.op === 'ratio' || plan.op === 'planVsActual' ? '%' : sourceUnit
   const shown = (value: number, valueUnit = unit) => format(value) + (valueUnit === '%' ? '%' : valueUnit ? ' ' + valueUnit : '')
@@ -381,20 +416,22 @@ export function executeTableOperation(p: Profile, semantics: TableSemantics, pla
     baselineBasis,
   ].filter(Boolean).join(' ')
   const calculate = (selected: SelectedRows): Measured | Problem => {
-    const result = measure(p, semantics, plan, selected, index, pairedIndex, baseline)
+    const result = measure(p, semantics, plan, selected, index, pairedIndex, baseline, chatWarnings)
     return 'status' in result || isSafe(result.value) ? result : unsupported('Результат выходит за допустимый диапазон.', 'calculation')
   }
+  const withExcludedValues = (problem: Problem): Problem => problem.status === 'missing' && excludedValues.length
+    ? {status:'unsupported',text:'Значения есть в итоговых строках выборки. Для запрошенного расчёта недостаточно исходных записей.',
+      basis:sourceRows(excludedValues),failure:'calculation'} : problem
   if (!group) {
     const result = calculate(rows)
-    if ('status' in result) return withWarnings(result)
+    if ('status' in result) return withWarnings(withExcludedValues(result))
     return withWarnings({ status: 'ok', text: label + ' — ' + shown(result.value) + '.', basis: formatBasis(result, rows.length), value: result.value,
       label, unit, sourceUnit, details: result.details })
   }
-  if (!rows.length) return withWarnings(missing())
+  if (!rows.length) return withWarnings(withExcludedValues(missing()))
   const mixed = mixedMeasures(p, rows)
   const comparableGroups = plan.op === 'count' || !mixed.length
-  const time = groupIndices.length === 1 && group.role === 'date'
-  const dates = groupIndices.filter(i => semantics[i].role === 'date')
+  const time = groupIndices.length === 1 && dates.length === 1
   const grains = [...new Set(dates.flatMap(i => rows.map(({ row }) => periodOf(row[i])?.grain)).filter(grain => grain !== undefined))]
   if (plan.grain && grains.length === 1 && grainOrder.indexOf(plan.grain) < grainOrder.indexOf(grains[0]))
     return unsupported('Точность исходных дат меньше выбранного уровня детализации.')
@@ -403,7 +440,7 @@ export function executeTableOperation(p: Profile, semantics: TableSemantics, pla
     for (const row of rows) {
       const parts = groupIndices.map(i => {
         const raw = row.row[i]
-        return semantics[i].role === 'date' ? periodLabel(raw, grain) : metadata.columns[i].unitDimension ? currencyCodeOf(raw) ?? raw : raw
+        return dates.includes(i) ? periodLabel(raw, grain) : metadata.columns[i].unitDimension ? currencyCodeOf(raw) ?? raw : raw
       })
       const key = parts.length === 1 ? parts[0] : JSON.stringify(parts)
       const label = parts.length === 1 ? parts[0] : parts.map(part => part ? JSON.stringify(part) : '(пропуск)').join(' · ')
@@ -417,8 +454,8 @@ export function executeTableOperation(p: Profile, semantics: TableSemantics, pla
   const displayedGrains = time && plan.grain ? [...new Set([...groups.keys()].flatMap(label => periodOf(label)?.grain ?? []))] : grains
   const timeGrain = time && displayedGrains.length === 1 && displayedGrains[0] !== 'year' ? displayedGrains[0] : undefined
   const ranking = comparableGroups && ['value-desc', 'value-asc', 'gap-desc'].includes(plan.sort ?? '')
-  if ((groups.size > 120 && timeGrain !== 'day' && !ranking && !plan.top) || (groups.size > 30 && !time && !ranking && !plan.top))
-    return unsupported('Слишком много групп. Добавьте фильтр или выберите более крупный период.')
+  const tooManyGroups = ((groups.size > 120 && timeGrain !== 'day') || (groups.size > 30 && !time)) && !ranking && !plan.top
+  if (tooManyGroups && !chatMode) return unsupported('Слишком много групп. Добавьте фильтр или выберите более крупный период.')
   const calculateGroups = (selection: ReturnType<typeof groupRowsBy>, reportSkips = true): GroupMeasurement[] | Problem => {
     if (selection.size > 10_000) return unsupported('Слишком много групп. Добавьте фильтр или выберите более крупный период.')
     const measured: GroupMeasurement[] = []
@@ -444,7 +481,7 @@ export function executeTableOperation(p: Profile, semantics: TableSemantics, pla
     return measured
   }
   const measured = calculateGroups(groups)
-  if (!Array.isArray(measured)) return withWarnings(measured)
+  if (!Array.isArray(measured)) return withWarnings(withExcludedValues(measured))
   const toPoint = ({ label, result, size }: GroupMeasurement): TablePoint => {
     const groupUnit = sourceUnit ?? scopeCurrency(p, result.used, index)
     const observedPeriods = time && timeGrain !== grains[0]
@@ -460,7 +497,7 @@ export function executeTableOperation(p: Profile, semantics: TableSemantics, pla
   const windowed = timeGrain === 'day' && measured.length > 120 && !plan.top && !ranking
   const focusedLabels = new Set(dailyFocus?.points.map(point => point.label))
   const visible = windowed ? dailyFocus ? measured.filter(group => focusedLabels.has(group.label)) : measured.slice(-31)
-    : plan.top || ranking ? measured.slice(0, plan.top ?? 12) : measured
+    : plan.top || ranking || (chatMode && (tooManyGroups || !comparableGroups)) ? measured.slice(0, plan.top ?? 12) : measured
   if (time && ranking && visible !== measured) visible.sort((a, b) => a.label.localeCompare(b.label, 'ru'))
   const points = visible.map(toPoint)
   const allowedTypes: ChartType[] = points.length < 2 || !comparableGroups
@@ -499,7 +536,7 @@ export function executeTableOperation(p: Profile, semantics: TableSemantics, pla
         ? ' Показан интервал вокруг наибольшего изменения между соседними наблюдаемыми датами из ' + format(measured.length) + ' дат.'
         : ' Показаны последние ' + format(points.length) + ' из ' + format(measured.length) + ' дат.'
         : points.length < measured.length ? ' Показаны ' + points.length + ' из ' + measured.length + ' рассчитанных групп.' : '')
-      + (!comparableGroups ? ' Группы показаны отдельно по единицам измерения.' : '')
+      + (!comparableGroups ? chatMode ? ' Единицы измерения групп могут различаться.' : ' Группы показаны отдельно по единицам измерения.' : '')
       + (measured.length < groups.size ? ' Группы, для которых расчёт невозможен, исключены.' : ''),
     label, unit, points, dimension: groupIndices.map(i => p.headers[i]).join(' · '), allowedTypes, denominator, timeGrain, dailyFocus, comparisons, comparisonExtremes,
     pointExtremes, comparableGroups, groupCount: measured.length })
