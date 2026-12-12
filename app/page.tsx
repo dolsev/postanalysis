@@ -227,7 +227,7 @@ export default function Page() {
                 <ClipboardPaste size={17} aria-hidden="true" /> <span>Вставить текст отчёта</span>
               </button>
             </div>
-            <motion.div key={tab} initial={enter} animate={appear} transition={reveal}>
+            <motion.div key={tab} className="input-tab-content" initial={enter} animate={appear} transition={reveal}>
               {tab === 'file' ? <>
                 <div className={'upload' + (drag ? ' drag' : '')}
                   onDragOver={e => { e.preventDefault(); setDrag(true) }}

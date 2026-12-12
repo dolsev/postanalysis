@@ -5,7 +5,7 @@ import { motion, useReducedMotion } from 'framer-motion'
 import { ChartBar, ChartLine, ChartPie, Circle, Donut } from 'lucide-react'
 import {
   Bar, BarChart, CartesianGrid, Legend, Line, LineChart, Pie, PieChart,
-  ReferenceLine, ResponsiveContainer, Tooltip, XAxis, YAxis,
+  ReferenceLine, ResponsiveContainer, Text, Tooltip, XAxis, YAxis, type TextProps,
 } from 'recharts'
 import { type Chart, format } from '../lib/contracts'
 
@@ -32,6 +32,23 @@ function periodLabel(value: unknown, grain: Chart['timeGrain'], short = false) {
   return short ? `${iso.slice(8)}.${iso.slice(5, 7)}` : iso
 }
 
+type LabelTickProps = Pick<TextProps, 'x' | 'y' | 'textAnchor' | 'verticalAnchor'> & {
+  payload: { value: unknown }
+}
+
+function labelTick(short: (value: unknown) => string, full: (value: unknown) => string) {
+  return ({ payload: { value }, ...position }: LabelTickProps) => (
+    <g>
+      <title>{full(value)}</title>
+      <Text {...position} {...axisTick} pointerEvents="bounding-box">{short(value)}</Text>
+    </g>
+  )
+}
+
+const categoryLabel = (value: unknown) => String(value)
+const shortCategoryLabel = (value: unknown) => shortLabel(categoryLabel(value))
+const categoryTick = labelTick(shortCategoryLabel, categoryLabel)
+
 export default function ReportChart({ chart }: { chart: Chart }) {
   const reduceMotion = useReducedMotion()
   const [roundType, setRoundType] = useState(chart.type)
@@ -42,13 +59,15 @@ export default function ReportChart({ chart }: { chart: Chart }) {
   const ChartIcon = line ? ChartLine : round ? ChartPie : ChartBar
   const ToggleIcon = donut ? Circle : Donut
   const grain = chart.timeGrain ?? (chart.points[0]?.label.length === 7 ? 'month' : 'day')
+  const fullPeriodLabel = (value: unknown) => periodLabel(value, grain)
+  const shortPeriodLabel = (value: unknown) => periodLabel(value, grain, true)
   const timePoints = line ? chart.points.map(point => ({ ...point, time: timeValue(point.label) })) : []
   const roundPoints = round ? chart.points.map((point, index) => ({ ...point, fill: colors[index % colors.length] })) : []
   const metrics = chart.metrics ?? [chart.unit || 'Значение']
   const pointEvidence = chart.points.some(point => point.basis || point.extra?.some(value => value.basis))
   const tooltip = <Tooltip
-    formatter={(value, name) => [format(Number(value)), chart.metrics ? String(name) : metrics[0]]}
-    labelFormatter={value => line ? periodLabel(value, grain) : String(value)}
+    formatter={(value, name) => [format(Number(value)), round || chart.metrics ? String(name) : metrics[0]]}
+    labelFormatter={line ? fullPeriodLabel : categoryLabel}
     animationDuration={160}
     cursor={line ? { stroke: '#9ab8d2', strokeDasharray: '4 4' } : { fill: '#0055a50c' }}
     contentStyle={{
@@ -67,7 +86,8 @@ export default function ReportChart({ chart }: { chart: Chart }) {
     labelStyle={{ color: '#17334d', fontWeight: 700 }}
     itemStyle={{ color: '#3e5b72', paddingBlock: 2 }}
   />
-  const legend = chart.metrics && <Legend wrapperStyle={{ color: '#526b82', fontSize: 11, paddingTop: 8 }} iconSize={8} />
+  const legend = chart.metrics && <Legend wrapperStyle={{ color: '#526b82', fontSize: 11, paddingTop: 8 }}
+    iconSize={8} formatter={name => <span title={name}>{name}</span>} />
 
   return <motion.section
     className="chart-card"
@@ -83,14 +103,15 @@ export default function ReportChart({ chart }: { chart: Chart }) {
         {donut ? 'Показать круг' : 'Показать кольцо'}
       </button>}
     </div>
-    <h3>{chart.title}</h3>
-    <p className="chart-unit">{chart.unit || 'Значение показателя'}</p>
+    <h3 title={chart.title}>{chart.title}</h3>
+    <p className="chart-unit" title={chart.unit || undefined}>{chart.unit || 'Значение показателя'}</p>
     <div className="chart-canvas" style={chart.type === 'bar' ? { height: Math.max(240, chart.points.length * 30) } : undefined}>
       <ResponsiveContainer width="100%" height="100%" minWidth={0}>
         {line ? <LineChart data={timePoints} margin={{ top: 16, right: 16, left: 0, bottom: 0 }} accessibilityLayer>
           <CartesianGrid vertical={false} stroke={plotGrid} />
           <XAxis dataKey="time" type="number" scale="time" domain={['dataMin', 'dataMax']}
-            tickFormatter={value => periodLabel(value, grain, true)} tick={axisTick} tickLine={false} axisLine={false} minTickGap={20} />
+            tickFormatter={shortPeriodLabel} tick={labelTick(shortPeriodLabel, fullPeriodLabel)}
+            tickLine={false} axisLine={false} minTickGap={20} />
           <YAxis width={48} tickFormatter={compact} tick={axisTick} tickLine={false} axisLine={false} />
           {tooltip}
           {legend}
@@ -109,7 +130,8 @@ export default function ReportChart({ chart }: { chart: Chart }) {
         </PieChart> : <BarChart data={chart.points} layout="vertical" margin={{ top: 8, right: 16, left: 0, bottom: 0 }} accessibilityLayer>
           <CartesianGrid horizontal={false} stroke={plotGrid} />
           <XAxis type="number" tickFormatter={compact} tick={axisTick} tickLine={false} axisLine={false} />
-          <YAxis type="category" dataKey="label" width={90} tickFormatter={shortLabel} tick={axisTick} tickLine={false} axisLine={false} />
+          <YAxis type="category" dataKey="label" width={90} tickFormatter={shortCategoryLabel}
+            tick={categoryTick} tickLine={false} axisLine={false} />
           <ReferenceLine x={0} stroke="#cbdceb" />
           {tooltip}
           {legend}
@@ -120,7 +142,7 @@ export default function ReportChart({ chart }: { chart: Chart }) {
     </div>
     {round && <ul className="chart-legend">
       {roundPoints.map(point => <li key={point.label}>
-        <span className="legend-name"><i style={{ background: point.fill }} />{point.label}</span>
+        <span className="legend-name" title={point.label}><i style={{ background: point.fill }} />{point.label}</span>
         <strong>{format(point.value)}</strong>
       </li>)}
     </ul>}
