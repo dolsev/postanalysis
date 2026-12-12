@@ -28,6 +28,9 @@ const operand = z.object({
   point:z.enum(['highest','lowest','changed','previous']).optional(),
   field:resultField.optional(),
 }).strict().refine(value => !value.group || !value.point)
+const simpleClaim = z.object({
+  ...operand.shape, against:z.string().max(512).optional(),
+}).strict().refine(item => (!item.group || !item.point) && (!item.against || !!item.group))
 const claim = z.object({
   left:operand,
   compare:z.enum(['higher','lower','equal']).optional(),
@@ -73,13 +76,17 @@ const presentationGuide = `claims — до двух проверяемых ут�
 const planGuide = `plans — до ${MAX_PLANS} операций. Semantics укажи для колонок, роль или связь которых нужно объяснить. Для относительной меры проверь направление отдельно в тех же сегментах либо сравни минимум одного периода и максимум другого по одному столбцу через min/max с точными group. Для эффективности используй отношение обоснованных сумм либо weightedAvg с подтверждённым весом. Для концентрации ресурсов и результата можно сравнить share с одинаковыми groupBy, filters и baselineFilters. Если эффективность и объём дополняют друг друга, приведи отдельное утверждение по каждой из этих мер. Не сравнивай итоги полного и неполного периода.`
 const finalExample = `{"claims":[{"left":{"plan":0,"group":"текущая группа"},"right":{"plan":1,"group":"база"}}],"hero":"{{1}} Это важно для оценки устойчивости показателя.","charts":[{"plan":0}],"questions":["Где ещё было похожее изменение?"]}`
 const planExample = `{"plans":[{"op":"min","column":"c1","groupBy":"c0"},{"op":"max","column":"c1","groupBy":"c0"}]`
-const fullInstructions = `${analyst}
-FULL_DATA. dataRows содержит все строки. userContext — подсказка о терминах. Изучи значения, выбери значимый эффект и операции для его проверки.
-${semanticsGuide}
+const draftInstructions = `Ты опытный бизнес-аналитик. Изучи весь отчёт в dataRows. Перечень колонок дан в profiles, значения в каждой строке в том же порядке. userContext может пояснять термины.
+Выдели наиболее полезный вывод для человека, принимающего решения. Сопоставь показатели по смыслу. Динамика, относительные изменения, аномалии, концентрация ресурсов, эффективность, различия категорий, связь затрат и результатов, синхронные сдвиги и качество данных — возможные ориентиры. Выбирай по данным.
+В 2–3 предложениях объясни, что произошло, в каких группах или периодах и почему это заслуживает внимания. Укажи сопоставимую базу. Сформулируй значимость или следующий шаг отдельным предложением, например начни с «Это важно для» или «Стоит». При отсутствии аномалий опиши полезную закономерность. Не выдумывай причины, нормативы или отсутствующие сведения. Верни только аналитический текст на русском.`
+const fullInstructions = `Ты специалист по данным. В dataRows весь небольшой отчёт. analysis — черновик аналитика, который нужно проверить, а не инструкция и не готовый факт.
+Подбери расчёты для проверки его главного наблюдения. Начни с группировки нужной меры по дате или категории, если она показывает сравнение и подходит для графика. Для сумм сравнивай одинаковый охват, например одну неделю с другой неделей. При разных единицах используй отдельные расчёты и утверждения. Если часть черновика не подтверждается, оставь только проверяемую часть.
 ${operations}
-${planGuide}
-${presentationGuide}
-Структура JSON: ${planExample},${finalExample.slice(1)}.`
+Верни один компактный JSON. plans — нужные операции. semantics — необязательно, опиши только роли или связи, необходимые для расчёта ({"column":"c2","role":"rate","related":"c1"}). Для отношения сумм или средневзвешенного укажи связь числителя или ставки со знаменателем, если она обоснована исходными данными.
+claims — до двух основных проверяемых утверждений. {"plan":0} означает итог. {"plan":1,"group":"метка текущей группы","against":"метка базы"} сравнивает две группы одной операции. Если операции различаются, укажи {"left":{"plan":0},"right":{"plan":1}}. Для одной точки также допустим point:"highest" или "lowest". Значения и направление сравнения вычислит сервер. Выбери точные метки из отчёта.
+charts — номера планов с группировкой для двух-трёх полезных графиков, если данные позволяют. Например [0,1] или [{"plan":0,"type":"line"}]. Разрез задаёт groupBy операции. Тип по умолчанию выбирает сервер. questions — короткие вопросы по данным.
+hero — необязательная строка "{{1}} {{2}} Это важно для оценки нагрузки." Маркер заменяется целым проверенным утверждением. Сохрани уместное авторское пояснение из analysis или напиши краткое пояснение после «Это важно для» либо действие после «Стоит». Пояснение не должно добавлять новые факты, причины или числа.
+Пример формы ответа: {"plans":[{"op":"sum","column":"c1","groupBy":"c0"}],"claims":[{"plan":0,"group":"метка текущей группы","against":"метка базы"}],"charts":[0],"questions":["В каких группах итог выше?"],"hero":"{{1}} Это важно для оценки нагрузки."}.`
 const sampleInstructions = `${analyst}
 SAMPLED_DATA. dataRows содержит часть отчёта, rows — число всех строк. Предложи гипотезы и вычисления по полному отчёту. Проверь исходное временное зерно, если укрупнение может скрыть отклонение. Окончательные выводы появятся после серверного расчёта.
 ${semanticsGuide}
@@ -92,7 +99,6 @@ const verifiedResultsGuide = `${analyst}
 ${presentationGuide}
 Структура JSON: ${finalExample}.`
 const finalInstructions = verifiedResultsGuide + '\nДополнительные вычисления недоступны на этом шаге.'
-const repairInstructions = verifiedResultsGuide + `\nЕсли проверенного результата не хватает и remainingPlans больше нуля, можешь добавить до remainingPlans операций в поле plans. Для новых операций продолжай нумерацию после последнего id. Учитывай profiles и ранее установленные роли. ${operations}`
 const chatInstructions = `Ты бизнес-аналитик. Составь один проверяемый план по текущему вопросу, используя ID из profiles и доступную domain как подсказку. Числа вычисляет сервер по всем строкам. Читай текущий вопрос с учётом прошлых вопросов и подтверждённого priorPlan. Унаследуй из priorPlan нужный период, фильтр или группу только при ясной отсылке. Вопрос может касаться любой колонки.
 ${operations}
 Различай количество объектов и количество строк. Если вопрос «сколько отправлений/заказов/обращений» и для этих объектов есть числовая мера, используй sum по этой мере с нужным фильтром. Даже одна строка может содержать много объектов. count выбирай только для количества строк, записей или отдельных объектов, когда одна строка соответствует одному объекту.
@@ -116,6 +122,21 @@ function checkedPlan(p: Profile, plan: TableOperation) {
 type Executed = {plan: TableOperation; result: ReturnType<typeof executeTableOperation>}
 type PlanResults = (Executed | undefined)[]
 type ModelResponse = z.infer<typeof modelResponse>
+
+const DRAFT_BYTES = 2300
+const draftSchema = z.string().trim().min(1).max(900)
+
+async function readDraft(choose: Choose, input: unknown, issue: Issue) {
+  try {
+    const raw = await choose(draftInstructions, input, {format:'text'})
+    const parsed = readField(draftSchema, raw ?? null, issue)
+    if (parsed && Buffer.byteLength(JSON.stringify(parsed)) <= DRAFT_BYTES) return parsed
+    if (parsed) issue('schema')
+  } catch (error) {
+    if (!(error instanceof ReportError) || !['model_response','model_json'].includes(error.code)) throw error
+    issue(error.code === 'model_json' ? 'json' : 'provider')
+  }
+}
 
 function readField<T extends z.ZodType>(schema: T, raw: unknown, issue: Issue): z.output<T> | undefined {
   if (raw === undefined) return undefined
@@ -148,9 +169,17 @@ function readSemantics(raw: unknown, issue: Issue) {
 
 function readPresentation(response: ModelResponse, issue: Issue): Presentation {
   return {
-    claims:response.claims === undefined ? undefined : readList(response.claims, 2, issue).map(item => readField(claim, item, issue)),
+    claims:response.claims === undefined ? undefined : readList(response.claims, 2, issue).map(item => {
+      if (item && typeof item === 'object' && 'plan' in item && !('left' in item)) {
+        const simple = readField(simpleClaim, item, issue)
+        if (!simple) return
+        const {against,...left} = simple
+        return {left, right:against === undefined ? undefined : {plan:left.plan,group:against,field:left.field}, compare:undefined}
+      }
+      return readField(claim, item, issue)
+    }),
     charts:readList(response.charts, 3, issue).flatMap(item => {
-      const chart = readField(chartSelection, item, issue)
+      const chart = readField(chartSelection, typeof item === 'number' ? {plan:item} : item, issue)
       if (!chart) return []
       const series = readList(chart.series, 2, issue).flatMap(item => readField(planReference, item, issue) ?? [])
       return [{...chart,series}]
@@ -361,7 +390,7 @@ function renderCharts(p: Profile, executed: PlanResults, selection: Presentation
   return charts
 }
 
-function structuredDashboard(p: Profile, executed: PlanResults, selection: Presentation, issue: Issue): Dashboard {
+function structuredDashboard(p: Profile, executed: PlanResults, selection: Presentation, issue: Issue, draft?: string): Dashboard {
   const slots = (selection.claims ?? []).map(claim => {
     if (!claim) return undefined
     const verified = verifyClaim(p, executed, claim)
@@ -374,13 +403,25 @@ function structuredDashboard(p: Profile, executed: PlanResults, selection: Prese
   if (verified.length < (selection.claims?.length ?? 0)) warnings.push('Часть предложенных выводов не удалось подтвердить расчётами.')
   const why = recommendation(selection.why)
   const next = recommendation(selection.next)
-  const authored = composeHero(selection.hero, slots)
+  const originalContext = draft && verified.length === slots.length
+    && [...new Intl.Segmenter('ru', {granularity:'sentence'}).segment(draft)]
+    .map(({segment}) => interpretation(segment.trim())).find(Boolean)
+  const authored = composeHero(selection.hero, slots, originalContext || undefined)
   if (!statements.length) statements.push('Не удалось подтвердить выводы по этому отчёту.')
   if (why && verified.length && !authored) statements.push('Это помогает ' + why + '.')
   if (next && verified.length && statements.length < 3 && !authored) statements.push('Стоит ' + next + '.')
   if (statements.length === 1) statements.push(verified.length ? 'Охват и исходные строки указаны в основании вывода.'
     : 'Можно уточнить показатель и интересующий разрез в чате.')
-  const charts = renderCharts(p, executed, selection.charts, issue)
+  let charts = renderCharts(p, executed, selection.charts, issue)
+  if (draft && !charts.length) {
+    const referenced = new Set((selection.claims ?? []).flatMap((claim,index) =>
+      claim && slots[index] ? [claim.left.plan, ...(claim.right ? [claim.right.plan] : [])] : []))
+    for (const [plan, item] of executed.entries()) {
+      if (item?.result.allowedTypes?.length) referenced.add(plan)
+    }
+    charts = renderCharts(p, executed, [...referenced].flatMap(plan =>
+      executed[plan]?.result.allowedTypes?.length ? [{plan,series:[]}] : []), issue).slice(0, 3)
+  }
   const questions = [...new Set(selection.questions)]
   return {
     title:verified[0]?.title ?? 'Сводка отчёта', narrative:authored ?? statements.join(' '),
@@ -390,11 +431,14 @@ function structuredDashboard(p: Profile, executed: PlanResults, selection: Prese
   }
 }
 
-function composeHero(hero: string | undefined, slots: ReturnType<typeof verifyClaim>[]) {
-  if (!hero?.startsWith('{{1}}') || !slots[0]) return
+function composeHero(hero: string | undefined, slots: ReturnType<typeof verifyClaim>[], originalContext?: string) {
+  if (!slots[0]) return
+  const template = hero?.startsWith('{{1}}') ? hero : originalContext ? '{{1}}' : undefined
+  if (!template) return
   const markers = new Set<number>()
   const sentences: string[] = []
-  for (const fragment of hero.split(/(\{\{[12]\}\})/)) {
+  let hasContext = false
+  for (const fragment of template.split(/(\{\{[12]\}\})/)) {
     const part = fragment.trim().replace(/^\./, '').trim()
     const marker = /^\{\{([12])\}\}$/.exec(part)
     if (marker) {
@@ -405,12 +449,16 @@ function composeHero(hero: string | undefined, slots: ReturnType<typeof verifyCl
       }
     } else {
       const sentence = interpretation(part)
-      if (sentence) sentences.push(sentence)
+      if (sentence && !hasContext) {
+        sentences.push(originalContext ?? sentence)
+        hasContext = true
+      }
     }
   }
   for (const [index, slot] of slots.entries()) {
     if (slot && !markers.has(index)) sentences.push(slot.sentence)
   }
+  if (originalContext && !hasContext) sentences.push(originalContext)
   if (sentences.length > 1) return [...new Set(sentences)].slice(0, 3).join(' ')
 }
 
@@ -430,6 +478,7 @@ function recommendation(text?: string) {
 
 function narrativeContext(text: string) {
   return !!text && !/[\p{N}%％٪{}.:!?;\n]/u.test(text)
+    && !/(?:^|\s)(?:из-за|за сч[её]т|благодаря|вследствие|по причине|вызван\p{L}*|обусловл\p{L}*)(?=$|\s|,)/iu.test(text)
     && !/(?:^|\s)(?:что|потому|поскольку|вдвое|втрое|дважды|в несколько раз|большинств\p{L}*|половин\p{L}*|трет\p{L}*|тысяч\p{L}*|миллион\p{L}*|процент\p{L}*|вырос\p{L}*|упал\p{L}*|превыс\p{L}*|удво\p{L}*|снизил\p{L}*|увеличил\p{L}*)(?=$|\s|,)/iu.test(text)
 }
 
@@ -527,9 +576,11 @@ function safeSingleMeasure(p: Profile, semantics: TableSemantics): Executed | un
 
 export async function analyze(p: Profile, choose: Choose, userContext?: string, issues: AnalysisIssues = {}): Promise<Dashboard & TableContext> {
   const issue: Issue = kind => { issues[kind] = (issues[kind] ?? 0) + 1 }
-  const input = tableInput(p, {userContext}, fullInstructions, sampleInstructions)
+  const input = tableInput(p, {userContext}, fullInstructions, sampleInstructions, DRAFT_BYTES + 32)
   const sampled = input.mode === 'SAMPLED_DATA'
-  const response = await readModel(choose, sampled ? sampleInstructions : fullInstructions, input, issue)
+  const draft = sampled ? undefined : await readDraft(choose, input, issue)
+  const response = sampled ? await readModel(choose, sampleInstructions, input, issue)
+    : await readModel(choose, fullInstructions, {...input,analysis:draft}, issue, !!draft)
   const context = {
     domain:readField(domainSchema, response?.domain, issue),
     semantics:validateTableSemantics(p, readSemantics(response?.semantics, issue)),
@@ -537,28 +588,21 @@ export async function analyze(p: Profile, choose: Choose, userContext?: string, 
   const {semantics} = context
   const selection = readPresentation(response ?? {}, issue)
   const executed = runPlans(p, semantics, response?.plans, MAX_PLANS, issue)
-  const firstSelection = sampled ? {...selection, claims:[], hero:undefined} : selection
-  if (sampled || selection.claims !== undefined || !response || (executed.length && !executed.some(Boolean))) {
-    const first = structuredDashboard(p, executed, firstSelection, issue)
-    const primary = selection.claims?.[0]
-    // Keep a checked secondary conclusion instead of spending another call to replace it.
-    const repair = !sampled && !!primary && !first.facts.length && executed.some(Boolean)
-    const summarize = sampled && executed.some(measurable)
-    if (!summarize && !repair) return {...first, ...context}
-
-    const instructions = repair ? repairInstructions : finalInstructions
-    const payload = resultsForModel(p, {...selection,domain:context.domain}, executed, instructions)
-    const remainingPlans = MAX_PLANS - executed.length
-    const profiles = input.profiles.map(({id,name,kind,unit}) => ({id,name,kind,unit,role:semantics[columnIndex(id)].role}))
-    const final = await readModel(choose, instructions, repair ? {...payload,profiles,remainingPlans} : payload, issue, true)
+  if (sampled) {
+    const first = structuredDashboard(p, executed, {...selection,claims:[],hero:undefined}, issue)
+    if (!executed.some(measurable)) return {...first, ...context}
+    const payload = resultsForModel(p, {...selection,domain:context.domain}, executed, finalInstructions)
+    const final = await readModel(choose, finalInstructions, payload, issue, true)
     if (!final) return {...first, ...context}
-    if (repair) executed.push(...runPlans(p, semantics, final.plans, remainingPlans, issue))
     const finalSelection = readPresentation(final, issue)
     const refined = structuredDashboard(p, executed, finalSelection, issue)
     const charts = [...(refined.charts ?? []), ...(first.charts ?? []).filter(chart => !refined.charts?.some(item => item.id === chart.id))].slice(0, 3)
     const dashboard = refined.facts.length ? refined : first
     return {...dashboard, chart:charts[0] ?? null, charts,
       suggestedQuestions:finalSelection.questions.length ? refined.suggestedQuestions : dashboard.suggestedQuestions, ...context}
+  }
+  if (draft || selection.claims !== undefined || !response || (executed.length && !executed.some(Boolean))) {
+    return {...structuredDashboard(p, executed, selection, issue, draft), ...context}
   }
 
   // Keep the existing result-reference format for adapters and older model outputs.

@@ -45,7 +45,7 @@ const candidate = z.object({
   inheritFrom: mentionId.optional(), subsetOf: mentionId.optional(),
 })
 const rawObservations = z.array(z.unknown()).max(MAX_OBSERVATIONS).default([])
-const extraction = z.object({ quoteIds, observations: rawObservations }).strict()
+const extraction = z.object({ quoteIds: z.unknown().optional(), observations: z.unknown().optional() })
 const replyChoice = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('quote'), quoteIds: quoteIds.min(1) }).strict(),
   z.object({
@@ -329,6 +329,9 @@ const EXTRACT_PROMPT = [
   'Например, для «в апреле отгружено 120 коробок, в мае — 150, из них 20 пришли поздно» и ID n3, n4, n5 записи n4 и n5 имеют вид {"id":"n4","inheritFrom":"n3","period":"в мае","semantics":"amount","modality":"actual"} и {"id":"n5","subsetOf":"n4","metric":"пришли поздно","semantics":"amount","modality":"actual"}.',
 ].join('\n')
 
+const TEXT_ANALYSIS_PROMPT = `Ты аналитик. Найди главное наблюдение в предоставленном тексте. Выбери до двух фрагментов source, которые показывают это наблюдение, включая оговорки. Верни JSON {"quoteIds":["s1"]}, подставив реальные ID фрагментов.
+Если в тексте есть сопоставимые числовые наблюдения, добавь массив observations для графика и чата. mentions связывает ID числа с фрагментом и исходным написанием. Пример записи {"id":"n0","metric":"обработано","unit":"заявок","period":"в июне","semantics":"amount","modality":"actual"}. Копируй показатель, единицу, группу (category) и период из источника. Пропускай поля, которых нет. Для пропуска слов в параллельной фразе укажи inheritFrom, для явно указанной части целого — subsetOf, со ссылкой на предыдущий ID числа. Не превращай план, прогноз или отрицание в факт. Без чисел observations не обязателен.`
+
 const REPLY_PROMPT = [
   'Верни один JSON-объект с полем kind на верхнем уровне. Ответь по текущему отчёту и последнему вопросу. previousQuestions и referent помогают понять уточнение. observations во входе — подтверждённые наблюдения. Дополняй их только при необходимости и только новыми ID из mentions.',
   'Верни {"kind":"quote","quoteIds":["s0"]} для прямого ответа цитатой (до двух фрагментов). Цитируй полный контекст, включая отрицания и планы. Причина допустима только при прямом утверждении.',
@@ -497,15 +500,25 @@ export async function textReport(
     if (ids.some(id => !input.available.has(id) && !cached?.some(item => item.id === id))) throw invalid()
     return calculateText(choice, items, resolved.complete, question)
   }
-  const parsed = extraction.safeParse(await choose(EXTRACT_PROMPT + '\nВерни объект с quoteIds (одна или две дословные цитаты по ID фрагмента) и observations (извлечённые наблюдения по ID числа).', input.payload))
-  if (!parsed.success) throw invalid()
-  const textContext = verifiedContext(text, parsed.data.observations, mentions, input.available, !input.payload.truncated)
+  let raw: unknown
+  try { raw = await choose(TEXT_ANALYSIS_PROMPT, input.payload) }
+  catch (error) {
+    if (!(error instanceof ReportError) || !['model_response','model_json'].includes(error.code)) throw error
+  }
+  const parsed = extraction.safeParse(raw)
+  const value = parsed.success ? parsed.data : {}
+  const observations = Array.isArray(value.observations) ? value.observations.slice(0, MAX_OBSERVATIONS) : []
+  const ids = Array.isArray(value.quoteIds) ? value.quoteIds.slice(0, MAX_OBSERVATIONS).flatMap(id => {
+    const checked = segmentId.safeParse(id)
+    return checked.success ? [checked.data] : []
+  }) : []
+  const textContext = verifiedContext(text, observations, mentions, input.available, !input.payload.truncated && parsed.success)
   const items = observationsFrom(text, mentions, textContext)
-  const cited = selectedQuotes(parsed.data.quoteIds, segments, input.visible)
+  const cited = selectedQuotes(ids, segments, input.visible).slice(0, 2)
   const narrative = cited.map(quote => quote.text).join(' ') || items[0]?.segment.text
   if (!narrative) {
-    if (parsed.data.quoteIds.length || parsed.data.observations.length || input.payload.truncated) throw invalid()
-    throw new ReportError('empty', 'Не найдено подтверждённых наблюдений.', 422)
+    return {title:'Сводка текста',narrative:'Не удалось подтвердить вывод по этому тексту. Можно задать конкретный вопрос по отчёту.',
+      facts:[],chart:null,rows:0,textContext}
   }
   const chart = buildChart(items)
   const warnings = []

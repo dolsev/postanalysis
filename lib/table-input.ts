@@ -1,6 +1,6 @@
 import { FILE_LIMIT, ReportError, type Profile } from './contracts'
 import { tableSignals } from './profile'
-import { fitsModelBudget } from './provider'
+import { fitsModelBudget, REQUEST_TOKEN_BUDGET } from './provider'
 
 const DEFAULT_THRESHOLD = 32_768
 const SMALL_ROW_COUNT = 20
@@ -12,7 +12,7 @@ function fullDataThreshold() {
     ? value : DEFAULT_THRESHOLD
 }
 
-export function tableInput(profile: Profile, data: object, fullInstructions: string, sampledInstructions: string) {
+export function tableInput(profile: Profile, data: object, fullInstructions: string, sampledInstructions: string, fullReserve = 0) {
   const profiles = tableSignals(profile).columns.map(({ hint, distinct, unit, min, max, grains, examples, scenarioDimension, unitDimension }, i) => ({
     id: 'c' + i, name: profile.headers[i], kind: profile.columns[i].kind, hint, unit, min, max,
     missing: profile.columns[i].missing, distinct, grains: grains.length ? grains : undefined,
@@ -33,7 +33,7 @@ export function tableInput(profile: Profile, data: object, fullInstructions: str
   if (full.dataRows.length === profile.rows && (profile.rows <= SMALL_ROW_COUNT || bytes <= threshold)) {
     // Examples duplicate values already included in full input.
     const payload = { ...full, profiles: profiles.map(({ examples, ...column }) => column) }
-    if (fitsModelBudget(fullInstructions, payload)) return payload
+    if (fitsModelBudget(fullInstructions, payload, REQUEST_TOKEN_BUDGET - fullReserve)) return payload
   }
 
   const sampled = {

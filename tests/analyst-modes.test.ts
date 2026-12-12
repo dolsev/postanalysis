@@ -24,6 +24,59 @@ const signalProfile = (count: number, at: number, padding = '') => profileTable(
 const resultRef = (plan: number) => ({left:{plan}})
 const extreme = (plan: number) => ({left:{plan,point:'highest'},right:{plan,point:'lowest'},compare:'higher'})
 
+it('передаёт весь отчёт аналитику, а специалисту его черновик и сохраняет авторский контекст после проверки', async () => {
+  const p = signalProfile(5, 1)
+  const draft = 'В начале января нагрузка лаборатории выросла до 9999 проб. Это важно для оценки нагрузки из-за аварии. Это важно для планирования смен лаборатории.'
+  const input = {mode:'FULL_DATA',dataRows:p.records.map((row,i) => [p.rowNumbers[i],row])}
+  const choose = vi.fn()
+    .mockImplementationOnce(async (prompt, data, options) => {
+      expect(prompt).not.toContain('plans')
+      expect(options).toEqual({format:'text'})
+      expect(data).toMatchObject(input)
+      return draft
+    })
+    .mockImplementationOnce(async (_prompt, data, options) => {
+      expect(data).toMatchObject({...input,analysis:draft})
+      expect(options).toBeUndefined()
+      return {
+        plans:[{op:'sum',column:'c2',groupBy:'c0'}],
+        claims:[{plan:0,group:'2026-01-02',against:'2026-01-01'}],
+        charts:[0,52],
+        questions:[false,'В какие дни было больше всего проб?'],
+      }
+    })
+  const result = await analyze(p, choose)
+  expect(result.narrative).toContain('выше на 838')
+  expect(result.narrative).toContain('Это важно для планирования смен лаборатории.')
+  expect(result.narrative).not.toContain('9999')
+  expect(result.narrative).not.toContain('аварии')
+  expect(result.facts[0].basis).toContain('Исходные строки:')
+  expect(result.charts).toHaveLength(1)
+  expect(result.chart?.points[1].value).toBe(918)
+  expect(result.suggestedQuestions).toEqual(['В какие дни было больше всего проб?'])
+  expect(choose).toHaveBeenCalledTimes(2)
+})
+
+it('при неподтверждённом сравнении сохраняет данные пригодной группировки, даже если ссылка на график ошибочна', async () => {
+  const p = signalProfile(5, 4)
+  const choose = vi.fn()
+    .mockResolvedValueOnce('В последнюю дату показатель вырос относительно всех предыдущих дат. Это важно для планирования смен.')
+    .mockResolvedValueOnce({
+      plans:[
+        {op:'change',column:'c2',filters:[{column:'c0',value:'2026-01-05'}],
+          baselineFilters:[{column:'c0',op:'lt',value:'2026-01-05'}]},
+        {op:'sum',column:'c2',groupBy:'c0'},
+      ],
+      claims:[{plan:0}],
+      charts:[52],
+    })
+  const result = await analyze(p, choose)
+  expect(result.narrative).toContain('Не удалось подтвердить выводы')
+  expect(result.facts).toHaveLength(0)
+  expect(result.chart?.points.map(point => point.value)).toEqual([80,80,80,80,918])
+  expect(choose).toHaveBeenCalledTimes(2)
+})
+
 it.each([0, 15, 29])('проверяет полный охват и исходное основание для аномалии в строке %d', async at => {
   const p = signalProfile(30, at)
   const choose = vi.fn(async (_prompt: string, input: unknown) => {
@@ -35,7 +88,7 @@ it.each([0, 15, 29])('проверяет полный охват и исходн
   expect(result.narrative).toContain('выше на 838')
   expect(result.facts[0].basis).toContain('Исходные строки: ' + (at + 2))
   expect(result.chart?.points[at].value).toBe(918)
-  expect(choose).toHaveBeenCalledTimes(1)
+  expect(choose).toHaveBeenCalledTimes(2)
 })
 
 it('считает аномалию вне выборки по всем строкам и передаёт во второй запрос только результаты', async () => {
@@ -132,10 +185,10 @@ it('сравнивает показатели в общем разрезе и с
   expect(dashboard.chart?.points.map(point => [point.value,point.extra?.[0].value])).toEqual([[100,40],[300,180],[100,90]])
 })
 
-it('ограничивает исправление неверного сравнения одним вызовом и убирает неподтверждённое утверждение', async () => {
+it('убирает неподтверждённое сравнение без третьего вызова', async () => {
   const malformed = {left:{plan:0,point:'lowest'},right:{plan:0,point:'highest'},compare:'higher'}
-  const choose = vi.fn().mockResolvedValueOnce({semantics:[],plans:[{op:'sum',column:'c2',groupBy:'c0'}],claims:[malformed]})
-    .mockResolvedValueOnce({claims:[malformed],why:'доказать фиктивный рост на 500%'})
+  const choose = vi.fn().mockResolvedValueOnce('Число проб выросло на 500%.')
+    .mockResolvedValueOnce({semantics:[],plans:[{op:'sum',column:'c2',groupBy:'c0'}],claims:[malformed],why:'доказать фиктивный рост на 500%'})
   const dashboard = await analyze(signalProfile(20,1),choose)
   expect(choose).toHaveBeenCalledTimes(2)
   expect(dashboard.facts).toEqual([])
@@ -149,7 +202,7 @@ it('разрешает нейтральное наблюдение при рав
     claims:[{...extreme(0),compare:'equal'}]}))
   const dashboard = await analyze(profile,choose)
   expect(dashboard.narrative).toContain('совпадает')
-  expect(choose).toHaveBeenCalledTimes(1)
+  expect(choose).toHaveBeenCalledTimes(2)
   for (const [plan, reason] of [[{op:'sql',column:'c2'},'unsupported'],[{op:'sum',column:'c99'},'semantic'],
     [{op:'sum',column:'c2',groupBy:['c0','c99']},'semantic']] as const) {
     const issues: AnalysisIssues = {}
@@ -249,16 +302,19 @@ it('обрабатывает квоту, HTTP-ошибку, неполный о�
 
   fetch.mockResolvedValueOnce(Response.json({success:true,result:{response:'\x60\x60\x60json\n{"checked":true}\n\x60\x60\x60'}}))
   expect(await cloudflare('system',{})).toEqual({checked:true})
-  expect(fetch).toHaveBeenCalledTimes(6)
+  fetch.mockResolvedValueOnce(Response.json({success:true,result:{response:'  Черновик аналитика.  '}}))
+  expect(await cloudflare('system',{}, {format:'text'})).toBe('Черновик аналитика.')
+  expect(JSON.parse(fetch.mock.calls.at(-1)![1].body).messages[0].content).toContain('Ответь обычным текстом')
+  expect(fetch).toHaveBeenCalledTimes(7)
 })
 
-it('не вызывает уточнение при проверенном главном выводе и ошибке во вспомогательном', async () => {
+it('не вызывает третий запрос при ошибке во вспомогательном выводе', async () => {
   const choose = vi.fn(async () => ({
     semantics:[],plans:[{op:'sum',column:'c2',groupBy:'c0'}],
     claims:[extreme(0),{left:{plan:0,group:'несуществующая группа'}}],
   }))
   const dashboard = await analyze(signalProfile(20,1),choose)
-  expect(choose).toHaveBeenCalledTimes(1)
+  expect(choose).toHaveBeenCalledTimes(2)
   expect(dashboard.narrative).toContain('выше на 838')
   expect(dashboard.facts).toHaveLength(1)
 })
@@ -270,14 +326,13 @@ it('проверяет поле сравнения, когда Gemma задаё�
   }))
   const dashboard = await analyze(signalProfile(20,1),choose)
   expect(dashboard.narrative).toContain('выше на 838')
-  expect(choose).toHaveBeenCalledTimes(1)
+  expect(choose).toHaveBeenCalledTimes(2)
 })
 
-it('проверяет ссылки повторного ответа Gemma без публикации свободного текста Hero', async () => {
+it('проверяет вычисления специалиста без публикации неподтверждённого черновика', async () => {
   const choose = vi.fn()
-    .mockResolvedValueOnce({semantics:[],plans:[{op:'sum',column:'c2',groupBy:'c0'}],
-      claims:[{left:{plan:0,group:'несуществующая группа'}}]})
-    .mockResolvedValueOnce({claims:[extreme(0)],hero:'Неподтверждённое число: 9999.'})
+    .mockResolvedValueOnce('Неподтверждённое число: 9999.')
+    .mockResolvedValueOnce({plans:[{op:'sum',column:'c2',groupBy:'c0'}],claims:[extreme(0)],hero:'Неподтверждённое число: 9999.'})
   const result = await analyze(signalProfile(20,1),choose)
   expect(result.narrative).toContain('выше на 838')
   expect(result.narrative).not.toContain('9999')
@@ -294,7 +349,7 @@ it('проверяет огрехи формы Gemma независимо от �
     charts:[{plan:7,type:'line'}, {plan:1,series:['ошибка']}, {plan:1,type:'bubble'}],
     hero:'{{1}} {{2}} Это важно для планирования нагрузки на лабораторию.',
     why:false, questions:[7,'Как распределены пробы по датам?'],
-  }))
+  })).mockResolvedValueOnce('Один из дней выделяется по нагрузке.' as never)
   const result = await analyze(signalProfile(20,1),choose,undefined,issues)
   expect(result.narrative).toContain('выше на 838')
   expect(result.narrative).toContain('Это важно для планирования нагрузки на лабораторию.')
@@ -303,7 +358,7 @@ it('проверяет огрехи формы Gemma независимо от �
   expect(result.charts?.map(chart => chart.type)).toEqual(['line'])
   expect(result.suggestedQuestions).toEqual(['Как распределены пробы по датам?'])
   expect(issues).toMatchObject({schema:6, semantic:2, calculation:1})
-  expect(choose).toHaveBeenCalledTimes(1)
+  expect(choose).toHaveBeenCalledTimes(2)
 })
 
 it('не публикует числа и написанные словами количества из объяснения Gemma', async () => {
@@ -317,7 +372,9 @@ it('не публикует числа и написанные словами к
 
 it.each([['model_json','json'],['model_response','provider']] as const)('возвращает читабельную сводку без AI-фактов при %s', async (code, category) => {
   const issues: AnalysisIssues = {}
-  const result = await analyze(signalProfile(20,1),async () => { throw new ReportError(code,'техническое сообщение',502) },undefined,issues)
+  const choose = vi.fn().mockResolvedValueOnce('Число проб менялось по датам.')
+    .mockRejectedValueOnce(new ReportError(code,'техническое сообщение',502))
+  const result = await analyze(signalProfile(20,1),choose,undefined,issues)
   expect(result).toMatchObject({narrative:expect.stringContaining('Не удалось подтвердить выводы'),facts:[],charts:[]})
   expect(issues).toEqual({[category]:1})
 })
@@ -326,7 +383,7 @@ it.each(['model_json','context'])('сохраняет график первог�
   const choose = vi.fn().mockResolvedValueOnce({
     plans:[{op:'sum',column:'c2',groupBy:'c0'}], claims:[{left:{plan:0,group:'несуществующая группа'}}], charts:[{plan:0}],
   }).mockRejectedValueOnce(new ReportError(code,'не удалось получить уточнение',code === 'context' ? 422 : 502))
-  const result = await analyze(signalProfile(20,1),choose)
+  const result = await analyze(signalProfile(300,1,'наблюдение за штатным ходом работы '.repeat(5)),choose)
   expect(result.charts?.[0].points[1].value).toBe(918)
   expect(result.facts).toEqual([])
   expect(choose).toHaveBeenCalledTimes(2)
@@ -334,10 +391,11 @@ it.each(['model_json','context'])('сохраняет график первог�
 
 it('принимает карту ролей Gemma по ID и не переопределяет несогласованный ID', async () => {
   const issues: AnalysisIssues = {}
-  const result = await analyze(signalProfile(20,1),async () => ({
+  const choose = vi.fn().mockResolvedValueOnce('В отчёте указано количество проб.').mockResolvedValueOnce({
     semantics:{c2:{role:'additive'}, c1:{column:'c2',role:'identifier'}},
     plans:[{op:'sum',column:'c2'}], claims:[resultRef(0)],
-  }),undefined,issues)
+  })
+  const result = await analyze(signalProfile(20,1),choose,undefined,issues)
   expect(result.semantics.find(item => item.column === 'c2')?.role).toBe('additive')
   expect(result.facts).toHaveLength(1)
   expect(issues).toEqual({schema:1})

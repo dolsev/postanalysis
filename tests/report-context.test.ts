@@ -57,7 +57,7 @@ it('повторно использует семантику при чате б�
   })
   const reply = await handle(upload(source, { question: 'Сколько всего?', reportContext: dashboard.reportContext }), 'chat', ask)
   expect(await reply.json()).toMatchObject({ status: 'answer', text: expect.stringContaining('30'), chatContext: expect.any(String) })
-  expect(choose).toHaveBeenCalledTimes(1)
+  expect(choose).toHaveBeenCalledTimes(2)
   expect(ask).toHaveBeenCalledTimes(1)
 })
 

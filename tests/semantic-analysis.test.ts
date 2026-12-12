@@ -23,7 +23,7 @@ it('вычисляет после семантического плана и с�
     charts:[{plan:2,type:'pie'},{plan:2,type:'bar'}],
   }))
   const dashboard = await analyze(logistics(), choose, 'Данные двух сортировочных узлов')
-  expect(choose).toHaveBeenCalledTimes(1)
+  expect(choose).toHaveBeenCalledTimes(2)
   expect(choose).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({
     profiles:expect.any(Array),userContext:'Данные двух сортировочных узлов',
     mode:'FULL_DATA',dataRows:[[2,['Восток','100','90','12']],[3,['Запад','200','150','3']]],
@@ -164,7 +164,7 @@ it('показывает допустимую сумму единственно�
   const report = profileTable([['Точка', 'Расходы, руб.'], ['А', '20'], ['Б', '180'], ['А', '']])
   const dashboard = await analyze(report, choose)
   expect(dashboard.facts[0]).toMatchObject({ value: 200, basis: expect.stringContaining('2 из 3') })
-  expect(choose).toHaveBeenCalledTimes(1)
+  expect(choose).toHaveBeenCalledTimes(2)
 })
 
 it('проверяет предложенную долю из двух явно типизированных колонок по каждой строке', async () => {

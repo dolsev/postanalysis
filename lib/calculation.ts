@@ -117,6 +117,7 @@ type Baseline = {
   total: number | null
   issue?: Problem
   hasNegative: boolean
+  periods: {index: number; count: number}[]
 }
 type Measured = { value: number; used: SelectedRows; details?: Details; formula?: string; snapshotDate?: string }
 type Problem = Pick<TableResult, 'status' | 'text' | 'basis' | 'failure'>
@@ -130,6 +131,10 @@ const tableOpLabels = {
   count: 'Число строк', sum: 'Сумма', avg: 'Среднее', min: 'Минимум', max: 'Максимум', share: 'Доля',
   change: 'Изменение', ratio: 'Доля', planVsActual: 'Выполнение плана', weightedAvg: 'Взвешенное среднее',
   median: 'Медиана', stddev: 'Стандартное отклонение', difference: 'Разница',
+}
+
+function countPeriods(rows: SelectedRows, index: number) {
+  return new Set(rows.map(({row}) => periodOf(row[index])?.label).filter(Boolean)).size
 }
 
 function scopeProblem(p: Profile, rows: SelectedRows): Problem | undefined {
@@ -237,6 +242,8 @@ function measure(p: Profile, semantics: TableSemantics, plan: TableOperation, ro
       return unsupported('Для доли нужны неотрицательные значения и выборка, входящая в знаменатель.')
   } else {
     if (rows.some(row => baseline.indexes.has(row.index))) return clarify('Текущая и базовая выборки пересекаются. Уточните периоды сравнения.')
+    if (baseline.periods.some(({index,count}) => countPeriods(used,index) !== count))
+      return clarify('Текущая и базовая выборки содержат разное число наблюдаемых периодов. Выберите сопоставимый охват.')
   }
   const change = plan.op === 'change'
   if (plan.op === 'difference') return { value: value - denominator, used, details: { numerator: value, denominator, delta: value - denominator },
@@ -336,8 +343,11 @@ export function executeTableOperation(p: Profile, semantics: TableSemantics, pla
     if (baselineOperation) {
       const base = matching(p, baselineFilters)
       const used = base.filter(({ row }) => row[index] !== '')
+      const compared = groupingIds(plan.groupBy).concat([...filters, ...baselineFilters].map(filter => filter.column))
+      const periods = plan.op === 'share' ? [] : [...new Set(compared.map(columnIndex))].flatMap(index =>
+        tableSignals(p).columns[index]?.grains.length ? [{index,count:countPeriods(used,index)}] : [])
       baseline = { rows:base, used, indexes:new Set(base.map(row => row.index)), total:aggregate(used, index, 'sum'),
-        issue:scopeProblem(p, base), hasNegative:used.some(({ row }) => numberOf(row[index])! < 0) }
+        issue:scopeProblem(p, base), hasNegative:used.some(({ row }) => numberOf(row[index])! < 0), periods }
     }
   } catch (error) {
     if (!(error instanceof ReportError)) throw error

@@ -41,13 +41,13 @@ export async function handle(req: Request, action: 'analyze' | 'chat', choose: C
   const analysisIssues: AnalysisIssues = {}
   const headers = { 'Cache-Control': 'no-store', 'X-Request-ID': id }
   let code = 'ok'
-  const model: Choose = async (instructions, data) => {
+  const model: Choose = async (instructions, data, options) => {
     const before = performance.now()
     if (data && typeof data === 'object' && 'mode' in data && (data.mode === 'FULL_DATA' || data.mode === 'SAMPLED_DATA'))
       tableMode = data.mode
     modelCalls++
     try {
-      return await choose(instructions, data, { signal: req.signal, onUsage: usage => {
+      return await choose(instructions, data, { ...options, signal: req.signal, onUsage: usage => {
         tokenUsage ??= { inputTokens: 0, outputTokens: 0, estimatedNeurons: 0 }
         tokenUsage.inputTokens += usage.inputTokens
         tokenUsage.outputTokens += usage.outputTokens

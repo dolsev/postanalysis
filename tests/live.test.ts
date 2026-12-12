@@ -12,11 +12,10 @@ it.skipIf(process.env.LIVE_AI !== '1')('проверяет живую модел
     if (sheet) form.append('sheet', sheet)
     if (question) form.append('question', question)
     if (reportContext) form.append('reportContext', reportContext)
-    const outputs: unknown[] = []
+    let calls = 0
     const adapter: typeof cloudflare = async (instructions, data, options) => {
-      const output = await cloudflare(instructions,data,options)
-      outputs.push(output)
-      return output
+      calls++
+      return cloudflare(instructions,data,options)
     }
     const action = question ? 'chat' : 'analyze'
     const response = process.env.SMOKE_URL
@@ -26,11 +25,8 @@ it.skipIf(process.env.LIVE_AI !== '1')('проверяет живую модел
     // Only synthetic fixture results are printed here.
     const { reportContext: reportToken, chatContext: chatToken, ...result } = data
     console.info(name, sheet ?? '', question ?? '', response.status, JSON.stringify(result))
-    if (response.status !== 200 || (question && !['answer', 'limited'].includes(result.status))
-      || (name === 'finance.csv' && !question && !result.narrative?.includes('90%')))
-      console.info('Synthetic fixture model outputs', JSON.stringify(outputs))
     expect(response.status).toBe(200)
-    if (!process.env.SMOKE_URL) expect(outputs).toHaveLength(1)
+    if (!process.env.SMOKE_URL) expect(calls).toBe(!question && !name.endsWith('.txt') ? 2 : 1)
     return data
   }
   if (process.env.LIVE_TEXT_ONLY !== '1') {

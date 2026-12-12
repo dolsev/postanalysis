@@ -18,11 +18,22 @@ it('рассчитывает среднее по выбранной группе
 })
 it('проверяет предложение полностью, сохраняя отрицание',async()=>{
  const source='Продажи не выросли. Планируем рост.'
- await expect(textReport(source,null,async()=>({quoteIds:['s99']}))).rejects.toThrow()
+ expect(await textReport(source,null,async()=>({quoteIds:['s99']})))
+  .toMatchObject({facts:[],chart:null,narrative:expect.stringContaining('Не удалось подтвердить')})
  expect(await textReport(source,'Выросли ли продажи?',async()=>({reply:{kind:'quote',quoteIds:['s0']}})))
   .toMatchObject({status:'answer',text:'Продажи не выросли.',basis:'Продажи не выросли.'})
  expect(await textReport(source,'Что планируется?',async()=>({reply:{kind:'quote',quoteIds:['s1']}})))
   .toMatchObject({status:'answer',text:'Планируем рост.',basis:'Планируем рост.'})
+})
+
+it('сохраняет подтверждённую цитату TXT при ошибках других компонентов', async () => {
+ const choose = vi.fn(async () => ({quoteIds:[false,'s99','s0'],observations:{invalid:true},extra:'ignored'}))
+ const response = await handle(upload('Дежурный телескоп недоступен. Причина в отчёте не указана.', 'report.txt'), 'analyze', choose)
+ expect(response.status).toBe(200)
+ expect(await response.json()).toMatchObject({
+  narrative:'Дежурный телескоп недоступен.', facts:[{basis:'Дежурный телескоп недоступен.'}], chart:null,
+ })
+ expect(choose).toHaveBeenCalledTimes(1)
 })
 
 it('возвращает понятную ошибку для CSV с невалидным UTF-8 и не вызывает AI',async()=>{
