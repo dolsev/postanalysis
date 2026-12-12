@@ -41,6 +41,17 @@ it('проверяет знаменатель и считает долю по в
 it('вычисляет изменение между непересекающимися периодами', () => {
   expect(calc({op:'change',column:'c2',filters:[{column:'c0',op:'gte',value:'2026-02-01'}],baselineFilters:[{column:'c0',op:'lt',value:'2026-02-01'}]}).value).toBe(50)
 })
+it('проверяет охват наблюдаемых дат при сравнении итогов', () => {
+  const shipments = profileTable([
+    ['Дата','Количество отправлений'],
+    ['2026-02-01','10'], ['2026-02-08','20'], ['2026-02-15','80'],
+  ])
+  for (const op of ['change', 'difference']) {
+    expect(calc({op,column:'c1',filters:[{column:'c0',value:'2026-02-15'}],
+      baselineFilters:[{column:'c0',op:'lt',value:'2026-02-15'}]}, shipments))
+      .toMatchObject({status:'clarify',text:expect.stringContaining('разное число наблюдаемых периодов')})
+  }
+})
 it('не усредняет коды и отклоняет несуществующий столбец', () => {
   expect(calc({op:'avg',column:'c3'}).status).toBe('unsupported')
   expect(calc({op:'sum',column:'c99'}).status).toBe('unsupported')

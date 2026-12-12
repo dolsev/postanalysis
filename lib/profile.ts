@@ -4,10 +4,10 @@ import { CELL_LIMIT, COLUMN_LIMIT, Column, FILE_LIMIT, Profile, ReportError, for
 
 type ProfileOptions = { percentColumns?: readonly number[] }
 export type PeriodGrain = 'day' | 'month' | 'quarter' | 'year'
-export type ColumnHint = 'identifier' | 'category' | 'date' | 'additive' | 'rate' | 'average' | 'snapshot' | 'cumulative' | 'plan' | 'actual' | 'unknown'
+export type ColumnHint = 'identifier' | 'category' | 'date' | 'additive' | 'rate' | 'average' | 'measurement' | 'snapshot' | 'cumulative' | 'plan' | 'actual' | 'unknown'
 type ColumnSignals = {
   hint: ColumnHint; distinct: number; unit?: string; min?: number; max?: number
-  grains: PeriodGrain[]; examples: string[]; unitDimension: boolean
+  grains: PeriodGrain[]; examples: string[]; unitDimension: boolean; scenarioDimension: boolean
 }
 type TableSignals = { columns: ColumnSignals[]; totals: Set<number>; duplicates: number }
 const signals = new WeakMap<Profile, TableSignals>()
@@ -49,12 +49,13 @@ function isUnitDimension(name: string, values: readonly string[]) {
 }
 
 function unitOf(name: string) {
-  const end = name.trim().replace(/[\])]+$/, '').trim()
+  const end = name.trim().replace(/[\])]+$/, '').replace(/_/g, ' ').trim()
   const tail = end.split(/[,\[(]/).at(-1)?.trim().toLowerCase() ?? ''
   const scaled = /(?:^|\s)(тыс\.?|тысяч[аи]?|млн\.?|млрд\.?|thousand|million|billion)\s*([%а-яёa-z₽$]+\.?)$/i.exec(tail)
   const token = (scaled?.[2] ?? tail.split(/\s+/).at(-1))?.replace(/\.$/, '')
   if (!token) return
-  const unit = currencyCodeOf(token) ?? (/^(%|шт|кг|г|тонн|т|м|км|час|ч|мин|сек|дн|s|kg|km|pcs)$/.test(token) ? token : undefined)
+  const unit = currencyCodeOf(token) ?? (/^(%|проц|процент(?:ы|ов)?|pct|percent)$/.test(token) ? '%'
+    : /^(шт|кг|г|тонн|т|м|м²|м³|км|л|мл|час|ч|мин|сек|дн|s|h|kg|km|pcs|квт·ч|kwh)$/.test(token) ? token : undefined)
   if (!unit || !scaled) return unit
   const scale = scaled[1]
   const prefix = /^(тыс|thousand)/i.test(scale) ? 'тыс.' : /^(млрд|billion)/i.test(scale) ? 'млрд' : 'млн'
@@ -62,13 +63,15 @@ function unitOf(name: string) {
 }
 
 function measureHint(name: string): ColumnHint {
+  name = name.replace(/_/g, ' ')
   if (/%|процент|дол[яиею]|коэффициент|конверси|\bsla\b|\brate\b|\bpercent/i.test(name)) return 'rate'
-  if (/средн|цена|тариф|температур|\baverage\b|\bavg\b|\bprice\b/i.test(name)) return 'average'
+  if (/средн|цена|тариф|\baverage\b|\bavg\b|\bprice\b/i.test(name)) return 'average'
+  if (/температур|давлени|влажност|\btemperature\b|\bpressure\b|\bhumidity\b/i.test(name)) return 'measurement'
   if (/остат|баланс|на (?:конец|начало)|\bstock\b|\bbalance\b/i.test(name)) return 'snapshot'
   if (/накоп|нарастающ|с начала|\bytd\b|\bmtd\b|\bcumulat/i.test(name)) return 'cumulative'
   if (/\bplan\b|\btarget\b|(?:^|[^а-яё])план(?:$|[^а-яё])|целев/i.test(name)) return 'plan'
   if (/\bactual\b|(?:^|[^а-яё])факт(?:$|[^а-яё])/i.test(name)) return 'actual'
-  if (/количество|отправлен|обработано|доставлен|просрочен|всего заказ|обращени|расход|затрат|выручк|продаж|оплат|объ[её]м|сумма|\bcount\b|\bvolume\b|\brevenue\b|\bcost\b/i.test(name)) return 'additive'
+  if (/количество|отправлен|обработано|доставлен|просрочен|всего заказ|обращени|расход|затрат|выручк|продаж|оплат|объ[её]м|сумма|прибыл|себестоимост|\bcount\b|\bvolume\b|\brevenue\b|\bcost\b|\bprofit\b/i.test(name)) return 'additive'
   return 'unknown'
 }
 
@@ -96,46 +99,15 @@ function columnSignals(name: string, kind: Column['kind'], values: string[], per
   const candidates = kind === 'identifier' ? [] : min !== undefined
     ? [values[0], String(min), values[Math.floor(values.length / 2)], String(max)]
     : distinct.size <= 8 ? [...distinct] : [values[0], values[Math.floor(values.length / 2)], values[values.length - 1]]
+  const scenarios = new Set([...distinct].flatMap(value => /^(?:план(?:ов(?:ый|ое|ая|ые))?|plan|target)$/i.test(value.trim()) ? ['plan']
+    : /^(?:факт(?:ическ(?:ий|ое|ая|ие))?|actual)$/i.test(value.trim()) ? ['actual'] : []))
   return { hint, distinct: distinct.size, unit, min, max, grains,
     examples: [...new Set(candidates.filter(value => value && value.length <= 100))],
-    unitDimension: isUnitDimension(name, values) }
+    unitDimension: isUnitDimension(name, values), scenarioDimension: scenarios.size === 2 }
 }
 
 export function tableSignals(profile: Profile) {
   return signals.get(profile)!
-}
-
-export function tablePromptProfile(profile: Profile, budget = 9000) {
-  const descriptors = tableSignals(profile).columns
-  const clean = (value: string) => value.replace(/[\u0000-\u001f\u007f]/g, ' ')
-  const names = profile.headers.map(clean)
-  let nameLimit = 120
-  let compact = profile.columns.map((column, i) => ({
-    id: 'c' + i, name: names[i], kind: column.kind, hint: descriptors[i].hint,
-  }))
-  const namesBudget = Math.max(Math.min(budget, compact.length * 82), Math.floor(budget * 0.72))
-  while (nameLimit > 0 && JSON.stringify(compact).length > namesBudget) {
-    nameLimit = Math.floor(nameLimit * 0.75)
-    compact = compact.map((column, i) => ({ ...column, name: names[i].slice(0, nameLimit) }))
-  }
-  // Allocate optional statistics across columns after reserving space for their stable IDs.
-  let length = JSON.stringify(compact).length
-  const include = (entries: object[]) => {
-    compact = compact.map((column, i) => {
-      const full = { ...column, ...entries[i] }
-      const extra = JSON.stringify(full).length - JSON.stringify(column).length
-      if (length + extra > budget) return column
-      length += extra
-      return full
-    })
-  }
-  include(descriptors.map(({ unit, grains, unitDimension }) => ({
-    unit, grains: grains.length ? grains : undefined, unitDimension: unitDimension || undefined,
-  })))
-  include(descriptors.map(({ distinct }, i) => ({ distinct, missing: profile.columns[i].missing })))
-  include(descriptors.map(({ min, max }) => ({ min, max })))
-  include(descriptors.map(({ examples }) => ({ examples: examples.length ? examples.map(clean) : undefined })))
-  return compact
 }
 
 function records(text: string): { record: string[]; info: { lines: number } }[] {
@@ -186,7 +158,7 @@ export function profileTable([headers = [], ...input]: string[][], sourceLines?:
   })
   const columns: Column[] = headers.map((name, i) => {
     const values = rows.map(r => r[i]).filter(v => v !== '')
-    const identifier = /код|номер|телефон|артикул|^индекс$|^год$|^year$|(^|\W)(?:id|sku|inn)($|\W)/i.test(name) || values.some(v => /^0\d+$/.test(v))
+    const identifier = /идентификатор|код|номер|телефон|артикул|^индекс$|^год$|^year$|(^|\W)(?:id|sku|inn)($|\W)/i.test(name.replace(/_/g, ' ')) || values.some(v => /^0\d+$/.test(v))
     const numeric = values.length > 0 && values.every(v => numberOf(v) !== null)
     const date = values.length > 0 && values.every(v => dateOf(v) !== null)
     const kind = identifier ? 'identifier' : date ? 'date' : numeric ? 'number' : 'category'

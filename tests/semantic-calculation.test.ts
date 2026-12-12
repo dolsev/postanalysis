@@ -2,7 +2,9 @@ import { readFileSync } from 'node:fs'
 import { strFromU8, strToU8, unzipSync, zipSync } from 'fflate'
 import { expect, it } from 'vitest'
 import { executeTableOperation, tableOperationSchema } from '../lib/calculation'
-import { profileCSV, profileTable, tablePromptProfile } from '../lib/profile'
+import { profileCSV, profileTable } from '../lib/profile'
+import { fitsModelBudget } from '../lib/provider'
+import { tableInput } from '../lib/table-input'
 import { validateTableSemantics, type TableSemantics } from '../lib/table-semantics'
 import { workbook } from '../lib/workbook'
 
@@ -18,11 +20,12 @@ function fixture(data: string[][], roles: TableSemantics = []) {
 it('профилирует все допустимые колонки без построения серий и укладывается в бюджет JSON', () => {
   const headers = Array.from({ length: 100 }, (_, i) => String(i) + '"\\\r\n'.repeat(28))
   const { profile } = fixture([headers, headers.map(() => '123'), headers.map(() => '303')])
-  const compact = tablePromptProfile(profile)
+  const payload = tableInput(profile, {}, 'system prompt', 'system prompt')
   expect(profile).not.toHaveProperty('facts')
   expect(profile).not.toHaveProperty('series')
-  expect(compact.map(column => column.id)).toEqual(headers.map((_, i) => 'c' + i))
-  expect(JSON.stringify(compact).length).toBeLessThanOrEqual(9000)
+  expect(payload.profiles.map(column => column.name)).toEqual(headers)
+  expect(payload.profiles.map(column => column.id)).toEqual(headers.map((_, i) => 'c' + i))
+  expect(fitsModelBudget('system prompt', payload)).toBe(true)
 })
 
 it('применяет роли консервативно для SLA, кода, остатка и непрозрачного показателя', () => {

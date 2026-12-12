@@ -2,7 +2,7 @@ import { expect, it, vi } from 'vitest'
 import { analyze, answer } from '../lib/analysis'
 import { NO_INFORMATION } from '../lib/contracts'
 import { profileTable } from '../lib/profile'
-import { MODEL_CONTEXT_LIMIT } from '../lib/provider'
+import { fitsModelBudget } from '../lib/provider'
 
 const logistics = () => profileTable([
   ['Узел', 'План отправлений, шт.', 'Факт отправлений, шт.', 'Просрочено, шт.'],
@@ -23,10 +23,10 @@ it('вычисляет после семантического плана и с�
     charts:[{plan:2,type:'pie'},{plan:2,type:'bar'}],
   }))
   const dashboard = await analyze(logistics(), choose, 'Данные двух сортировочных узлов')
-  expect(choose).toHaveBeenCalledTimes(1)
+  expect(choose).toHaveBeenCalledTimes(2)
   expect(choose).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({
     profiles:expect.any(Array),userContext:'Данные двух сортировочных узлов',
-    pairedSample:{columns:['c1','c2','c3'],rows:[['100','90','12'],['200','150','3']]},
+    mode:'FULL_DATA',dataRows:[[2,['Восток','100','90','12']],[3,['Запад','200','150','3']]],
   }))
   expect(dashboard.domain).toBe('logistics')
   expect(dashboard.title).toBe('Факт ниже плана на 60 шт')
@@ -79,11 +79,11 @@ it('не суммирует столбец с непрозрачным назв�
   expect(dashboard.semantics[1]).toMatchObject({role:'unknown',uncertain:true})
 })
 
-it('сохраняет ID всех колонок в 16 000 символов для широкого отчёта', async () => {
+it('сохраняет ID всех колонок в безопасном контексте для широкого отчёта', async () => {
   const headers = Array.from({length:100}, (_, i) => `Operational report field ${i + 1}`)
   const rows = Array.from({length:8}, (_, r) => headers.map((_, c) => `Category ${r + 1} with descriptive name and code ${c + 1}`))
   const choose = vi.fn(async (_prompt: string, payload: unknown) => {
-    expect(JSON.stringify(payload).length).toBeLessThanOrEqual(MODEL_CONTEXT_LIMIT)
+    expect(fitsModelBudget(_prompt, payload)).toBe(true)
     expect(payload).toMatchObject({profiles:expect.arrayContaining([expect.objectContaining({id:'c99',name:headers[99],kind:'category',hint:'category'})])})
     return {plan:{op:'count'}}
   })
@@ -95,7 +95,7 @@ it('сохраняет ID всех колонок в 16 000 символов д�
 it('передаёт модели редкие категории небольшого справочника', async () => {
   const profile = profileTable([['Статус', 'Отправления'], ['Доставлено', '700'], ['Задержано', '100'], ['Доставлено', '200']])
   await answer(profile, 'Сколько отправлений задержано?', async (_prompt, payload) => {
-    expect(payload).toMatchObject({ profiles: expect.arrayContaining([expect.objectContaining({ id: 'c0', examples: ['Доставлено', 'Задержано'] })]) })
+    expect(payload).toMatchObject({ mode:'FULL_DATA', dataRows:expect.arrayContaining([[3,['Задержано','100']]]) })
     return { plan: { op: 'sum', column: 'c1', filters: [{ column: 'c0', op: 'eq', value: 'Задержано' }] } }
   })
 })
@@ -164,7 +164,7 @@ it('показывает допустимую сумму единственно�
   const report = profileTable([['Точка', 'Расходы, руб.'], ['А', '20'], ['Б', '180'], ['А', '']])
   const dashboard = await analyze(report, choose)
   expect(dashboard.facts[0]).toMatchObject({ value: 200, basis: expect.stringContaining('2 из 3') })
-  expect(choose).toHaveBeenCalledTimes(1)
+  expect(choose).toHaveBeenCalledTimes(2)
 })
 
 it('проверяет предложенную долю из двух явно типизированных колонок по каждой строке', async () => {

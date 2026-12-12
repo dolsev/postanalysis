@@ -1,10 +1,10 @@
-import { analyze, answer, tableContextSchema, tableReferentSchema } from './analysis'
+import { analyze, answer, tableContextSchema, tableReferentSchema, type AnalysisIssues } from './analysis'
 import { BODY_LIMIT, FILE_LIMIT, HISTORY_LIMIT, QUESTION_LIMIT, TEXT_LIMIT, ReportError } from './contracts'
 import { z } from 'zod'
 import { workbook } from './workbook'
 import { textReport, textContextSchema, textReferentSchema } from './text'
 import { profileCSV, profileTable } from './profile'
-import { cloudflare, type Choose } from './provider'
+import { cloudflare, type Choose, type ModelUsage } from './provider'
 import { readContext, reportBinding, signContext } from './report-context'
 
 async function readForm(req: Request) {
@@ -36,17 +36,24 @@ export async function handle(req: Request, action: 'analyze' | 'chat', choose: C
   let size = 0
   let modelCalls = 0
   let modelDuration = 0
-  let tokenUsage: { inputTokens: number; outputTokens: number } | undefined
+  let tableMode: 'FULL_DATA' | 'SAMPLED_DATA' | undefined
+  let tokenUsage: ModelUsage | undefined
+  const analysisIssues: AnalysisIssues = {}
   const headers = { 'Cache-Control': 'no-store', 'X-Request-ID': id }
   let code = 'ok'
-  const model: Choose = async (instructions, data) => {
+  const model: Choose = async (instructions, data, options) => {
     const before = performance.now()
+    if (data && typeof data === 'object' && 'mode' in data && (data.mode === 'FULL_DATA' || data.mode === 'SAMPLED_DATA'))
+      tableMode = data.mode
     modelCalls++
     try {
-      return await choose(instructions, data, { signal: req.signal, onUsage: usage => {
-        tokenUsage ??= { inputTokens: 0, outputTokens: 0 }
+      return await choose(instructions, data, { ...options, signal: req.signal, onUsage: usage => {
+        tokenUsage ??= { inputTokens: 0, outputTokens: 0, estimatedNeurons: 0 }
         tokenUsage.inputTokens += usage.inputTokens
         tokenUsage.outputTokens += usage.outputTokens
+        tokenUsage.estimatedNeurons += usage.estimatedNeurons
+        if (usage.reasoningTokens !== undefined)
+          tokenUsage.reasoningTokens = (tokenUsage.reasoningTokens ?? 0) + usage.reasoningTokens
       } })
     } finally { modelDuration += performance.now() - before }
   }
@@ -110,7 +117,7 @@ export async function handle(req: Request, action: 'analyze' | 'chat', choose: C
     }
     parseMs = Math.round(performance.now() - before)
     if (question === null) {
-      const { semantics, domain, ...dashboard } = await analyze(profile, model, userContext?.trim() || undefined)
+      const { semantics, domain, ...dashboard } = await analyze(profile, model, userContext?.trim() || undefined, analysisIssues)
       const context = { domain, semantics: semantics.map(({ column, role, uncertain, related }) => ({ column, role, uncertain, related })) }
       return Response.json({ ...dashboard, reportContext: signContext(context, 'table-report', binding) }, { headers })
     }
@@ -124,7 +131,8 @@ export async function handle(req: Request, action: 'analyze' | 'chat', choose: C
     code = e.code
     return Response.json({ code, message: e.message }, { status: e.status, headers })
   } finally {
-    console.info(JSON.stringify({ id, action, code, size, parseMs, modelCalls, modelMs: Math.round(modelDuration), ...tokenUsage, totalMs: Math.round(performance.now() - start) }))
+    console.info(JSON.stringify({ id, action, code, size, parseMs, tableMode, modelCalls, modelMs: Math.round(modelDuration), ...tokenUsage,
+      analysisIssues:Object.keys(analysisIssues).length ? analysisIssues : undefined, totalMs: Math.round(performance.now() - start) }))
   }
 }
 

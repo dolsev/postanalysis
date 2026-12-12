@@ -80,6 +80,14 @@ it('вычисляет долю только относительно прове
     ({ observations: badRelation, reply: { kind: 'share', partId: 'n2' } }))).toMatchObject({ status: 'unsupported' })
 })
 
+it('восстанавливает меру, когда перед тире есть только явный новый период', async () => {
+  const implicit = { ...actual, id:'n1', period:'во вторник' }
+  const result = await textReport(prose, 'Сколько отправлений обработано за понедельник и вторник?', async () => ({
+    ...sum, scope:'periods', periodIds:['n0','n1'], observations:[observations[0], implicit, observations[2]],
+  }))
+  expect(result).toMatchObject({status:'answer',text:'Сумма — 2 700 отправлений.'})
+})
+
 it('дополняет частичный снимок в том же вызове и принимает точное повторение унаследованной единицы', async () => {
   const { textContext } = await textReport(prose, null, async () => ({ quoteIds: ['s0'], observations: observations.slice(0, 2) }))
   const choose = vi.fn(async (_prompt: string, data: unknown) => {

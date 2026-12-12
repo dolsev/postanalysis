@@ -4,7 +4,7 @@ import { tableSignals } from './profile'
 
 export const columnIdSchema = z.string().regex(/^c(?:0|[1-9]\d?)$/)
 export const tableRoleSchema = z.enum([
-  'identifier', 'category', 'date', 'additive', 'rate', 'average', 'snapshot', 'cumulative', 'plan', 'actual', 'unknown',
+  'identifier', 'category', 'date', 'additive', 'rate', 'average', 'measurement', 'snapshot', 'cumulative', 'plan', 'actual', 'unknown',
 ])
 export const tableSemanticSchema = z.object({
   column: columnIdSchema,
@@ -23,7 +23,7 @@ export function columnIndex(id: string) {
   return Number(id.slice(1))
 }
 
-const protectedRoles: readonly TableRole[] = ['identifier', 'category', 'date', 'rate', 'average', 'snapshot', 'cumulative']
+const protectedRoles: readonly TableRole[] = ['identifier', 'category', 'date', 'rate', 'average', 'measurement', 'snapshot', 'cumulative', 'plan', 'actual']
 
 export function validateTableSemantics(p: Profile, candidates: TableSemantics): TableSemantics {
   const found = new Map<string, TableSemantic>()

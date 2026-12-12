@@ -60,3 +60,16 @@ test('адаптивный стартовый экран', async ({page}) => {
     expect(await page.evaluate(()=>document.documentElement.scrollWidth)).toBeLessThanOrEqual(width)
   }
 })
+
+test('показывает ограничение, если подтверждённого Hero нет', async ({page}) => {
+  await page.route('**/api/analyze', route => route.fulfill({ json:{
+    title:'Сводка отчёта', narrative:'Не удалось подтвердить выводы по этому отчёту.',
+    facts:[], rows:6, chart:null,
+  } }))
+  await page.goto('/')
+  await expect(page.locator('input[type=file]')).toBeEnabled()
+  await page.locator('input[type=file]').setInputFiles('public/demo/logistics.csv')
+  await expect(page.getByText('Ограниченный анализ', {exact:true})).toBeVisible()
+  await expect(page.getByText('Не удалось подтвердить выводы по этому отчёту.', {exact:true})).toBeVisible()
+  await expect(page.getByText('Основание вывода', {exact:true})).toHaveCount(0)
+})

@@ -17,17 +17,17 @@ const bytes = (s: string) => new TextEncoder().encode(s)
 
 describe('CSV → сводка → вопрос', () => {
   it('проверяет полный набор строк и группировку', async () => {
-    const choose = vi.fn(async () => ({
+    const choose = vi.fn().mockResolvedValueOnce('По регионам объём отправлений различается.').mockResolvedValueOnce({
       semantics: [{ column: 'c1', role: 'additive' }],
       plans: [{ op: 'sum', column: 'c1' }, { op: 'sum', column: 'c1', groupBy: 'c0' }],
-      hero: [0], charts: [{ plan: 1, type: 'bar' }],
-    }))
+      claims: [{plan:0}], charts: [1],
+    })
     const res = await handle(request(csv), 'analyze', choose)
     const data = await res.json()
     expect(res.status).toBe(200)
     expect(data.facts[0].value).toBe(1000)
     expect(data.chart.points.map((p: {value:number}) => p.value)).toEqual([300,450,250])
-    expect(choose).toHaveBeenCalledTimes(1)
+    expect(choose).toHaveBeenCalledTimes(2)
   })
   it('сохраняет BOM, ноль, дубликаты и числа с запятой', () => {
     const data = profileCSV(bytes('\ufeffГруппа;Количество\n"А;Б";-1,5\nВ;0\nВ;2\nВ;2\nВ;\n'))

@@ -18,11 +18,22 @@ it('рассчитывает среднее по выбранной группе
 })
 it('проверяет предложение полностью, сохраняя отрицание',async()=>{
  const source='Продажи не выросли. Планируем рост.'
- await expect(textReport(source,null,async()=>({quoteIds:['s99']}))).rejects.toThrow()
+ expect(await textReport(source,null,async()=>({quoteIds:['s99']})))
+  .toMatchObject({facts:[],chart:null,narrative:expect.stringContaining('Не удалось подтвердить')})
  expect(await textReport(source,'Выросли ли продажи?',async()=>({reply:{kind:'quote',quoteIds:['s0']}})))
   .toMatchObject({status:'answer',text:'Продажи не выросли.',basis:'Продажи не выросли.'})
  expect(await textReport(source,'Что планируется?',async()=>({reply:{kind:'quote',quoteIds:['s1']}})))
   .toMatchObject({status:'answer',text:'Планируем рост.',basis:'Планируем рост.'})
+})
+
+it('сохраняет подтверждённую цитату TXT при ошибках других компонентов', async () => {
+ const choose = vi.fn(async () => ({quoteIds:[false,'s99','s0'],observations:{invalid:true},extra:'ignored'}))
+ const response = await handle(upload('Дежурный телескоп недоступен. Причина в отчёте не указана.', 'report.txt'), 'analyze', choose)
+ expect(response.status).toBe(200)
+ expect(await response.json()).toMatchObject({
+  narrative:'Дежурный телескоп недоступен.', facts:[{basis:'Дежурный телескоп недоступен.'}], chart:null,
+ })
+ expect(choose).toHaveBeenCalledTimes(1)
 })
 
 it('возвращает понятную ошибку для CSV с невалидным UTF-8 и не вызывает AI',async()=>{
@@ -76,4 +87,27 @@ it('возвращает пустой ответ, когда точный фил
  const result=await answer(p,'На западе?',async()=>({plan:{op:'avg',column:'c1',filters:[{column:'c0',op:'eq',value:'Запад'}]}}))
  expect(result.text).toBe('В этом отчете нет такой информации')
  expect(result.basis).toBeNull()
+})
+
+it('пишет в серверный журнал метаданные без содержимого отчёта, вопроса и подписанного контекста', async () => {
+  const cell = 'ПРОВЕРКА_СОДЕРЖИМОГО_ЯЧЕЙКИ'
+  const question = 'ПРОВЕРКА_СОДЕРЖИМОГО_ВОПРОСА'
+  const secret = 'fixture-context-signing-key-not-a-production-secret'
+  const log = vi.spyOn(console,'info').mockImplementation(() => {})
+  vi.stubEnv('REPORT_CONTEXT_SECRET',secret)
+  try {
+    const form = new FormData()
+    form.append('file',new Blob(['Группа;Количество\n' + cell + ';12']),'synthetic-private-report.csv')
+    form.append('question',question)
+    const response = await handle(new Request('http://localhost/api/chat',{method:'POST',body:form}), 'chat',
+      async () => ({plan:{op:'sum',column:'c1',filters:[{column:'c0',op:'eq',value:cell}]}}))
+    const reply = await response.json()
+    expect(reply).toMatchObject({status:'answer',chatContext:expect.any(String),basis:expect.stringContaining(cell)})
+    const entry = String(log.mock.calls[0][0])
+    expect(JSON.parse(entry)).toMatchObject({action:'chat',code:'ok',modelCalls:1})
+    for (const text of [cell,question,secret,reply.chatContext,'synthetic-private-report.csv']) expect(entry).not.toContain(text)
+  } finally {
+    log.mockRestore()
+    vi.unstubAllEnvs()
+  }
 })

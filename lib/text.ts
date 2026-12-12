@@ -43,9 +43,9 @@ const candidate = z.object({
   metric: anchorText.optional(), unit: anchorText.optional(), category: anchorText.optional(), period: anchorText.optional(),
   semantics: semantics.default('unknown'), modality: modality.default('unknown'),
   inheritFrom: mentionId.optional(), subsetOf: mentionId.optional(),
-}).strict()
+})
 const rawObservations = z.array(z.unknown()).max(MAX_OBSERVATIONS).default([])
-const extraction = z.object({ quoteIds, observations: rawObservations }).strict()
+const extraction = z.object({ quoteIds: z.unknown().optional(), observations: z.unknown().optional() })
 const replyChoice = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('quote'), quoteIds: quoteIds.min(1) }).strict(),
   z.object({
@@ -185,7 +185,15 @@ function verifiedContext(
     const part = partMarker.test(prefix)
     const parallel = /^\s*(?:а\s+)?\S.+[—–:]\s*$/.test(prefix)
       && !/(?:не|вместо|против|план|факт|прогноз)\s*[-—–:]?\s*$/i.test(prefix)
-    const inherited = adjacent && parallel && item.inheritFrom === prior.id ? accepted.get(prior.id) : undefined
+    const preceding = adjacent ? accepted.get(prior.id) : undefined
+    const periodOnly = /^\s*(?:а\s+)?(.+?)[—–:]\s*$/i.exec(prefix)?.[1]
+    const previousPeriod = readSpan(text, preceding?.period)
+    // If the entire clause before the dash names the new period, the wording itself confirms the ellipsis.
+    const inherited = parallel && preceding && (item.inheritFrom === prior.id || (!item.inheritFrom
+      && !item.metric && periodOnly && item.period && preceding.modality === 'actual' && previousPeriod
+      && periodKey(periodOnly) === periodKey(item.period) && periodKey(periodOnly) !== periodKey(previousPeriod)
+      && nonoverlappingPeriods([{period:periodOnly},{period:previousPeriod}])))
+      ? preceding : undefined
     const parent = adjacent && part && (!item.subsetOf || item.subsetOf === prior.id) ? accepted.get(prior.id) : undefined
     const labelStart = prior?.segment.id === mention.segment.id && prior.clauseStart === mention.clauseStart
       ? prior.start + prior.raw.length : mention.clauseStart
@@ -316,15 +324,20 @@ const EXTRACT_PROMPT = [
   'source — исходные фрагменты sN в порядке индексов. mentions[nN] = [фрагмент, дословное число, позиция в фрагменте].',
   'Извлеки до ' + MAX_OBSERVATIONS + ' наблюдений, по одному на ID числа. Элемент: {"id":"n0","metric":"фраза из той же части фрагмента","unit":"единица","category":"категория","period":"период","semantics":"amount|ratio|average|stock|cumulative|identifier|unknown","modality":"actual|plan|forecast|approximate|negated|comparison|conditional|unknown"}.',
   'Копируй показатель, единицу, категорию и период из части фрагмента вокруг числа. Формулируй metric как точную непрерывную цитату без единицы: в «обработано 20 заказов» metric:«обработано», unit:«заказов». Категория — группа, например подразделение. Поля без точного основания пропускай. Даты и коды не являются показателями. Не выдавай план, прогноз, приблизительное число, отрицание или изменение за фактический объём.',
+  'Например, для «На складе за март отгружено 12 коробок» и соответствующего mentions.n0 верни {"id":"n0","metric":"отгружено","unit":"коробок","category":"На складе","period":"март","semantics":"amount","modality":"actual"}. Наблюдения должны покрывать все полезные числовые упоминания, включая упоминания в предложениях, которые не выбраны для цитирования.',
   'Для параллельной конструкции с пропущенными показателем и единицей («в понедельник обработано 1200 отправлений, во вторник — 1500») укажи inheritFrom с ID предыдущего числа того же фрагмента и явно укажи новый период. Для «из которых / из них / в том числе» укажи subsetOf с ID ближайшего предыдущего целого. Показатель подгруппы извлеки из её части фрагмента, отсутствующие единицу и период опусти.',
+  'Например, для «в апреле отгружено 120 коробок, в мае — 150, из них 20 пришли поздно» и ID n3, n4, n5 записи n4 и n5 имеют вид {"id":"n4","inheritFrom":"n3","period":"в мае","semantics":"amount","modality":"actual"} и {"id":"n5","subsetOf":"n4","metric":"пришли поздно","semantics":"amount","modality":"actual"}.',
 ].join('\n')
+
+const TEXT_ANALYSIS_PROMPT = `Ты аналитик. Найди главное наблюдение в предоставленном тексте. Выбери до двух фрагментов source, которые показывают это наблюдение, включая оговорки. Верни JSON {"quoteIds":["s1"]}, подставив реальные ID фрагментов.
+Если в тексте есть сопоставимые числовые наблюдения, добавь массив observations для графика и чата. mentions связывает ID числа с фрагментом и исходным написанием. Пример записи {"id":"n0","metric":"обработано","unit":"заявок","period":"в июне","semantics":"amount","modality":"actual"}. Копируй показатель, единицу, группу (category) и период из источника. Пропускай поля, которых нет. Для пропуска слов в параллельной фразе укажи inheritFrom, для явно указанной части целого — subsetOf, со ссылкой на предыдущий ID числа. Не превращай план, прогноз или отрицание в факт. Без чисел observations не обязателен.`
 
 const REPLY_PROMPT = [
   'Верни один JSON-объект с полем kind на верхнем уровне. Ответь по текущему отчёту и последнему вопросу. previousQuestions и referent помогают понять уточнение. observations во входе — подтверждённые наблюдения. Дополняй их только при необходимости и только новыми ID из mentions.',
   'Верни {"kind":"quote","quoteIds":["s0"]} для прямого ответа цитатой (до двух фрагментов). Цитируй полный контекст, включая отрицания и планы. Причина допустима только при прямом утверждении.',
   'Для расчёта используй только числовые ID nN, поле segmentId и ключи sN служат только для цитат. План: {"kind":"aggregate","op":"sum|avg|min|max","anchorId":"n0","scope":"period|category|report"} для одного периода, одной категории или полного отчёта. Для нескольких категорий одного периода используй scope:period. periodIds нужны только для нескольких разных периодов: {"kind":"aggregate","op":"sum","anchorId":"n0","scope":"periods","periodIds":["n0","n1"]}, по одному ID на запрошенный период. Учитывай весь перечисленный охват.',
   'Для доли явно названной подгруппы используй {"kind":"share","partId":"n2"}, где n2 — ID количества этой подгруппы. Для сравнимой пары: {"kind":"compare","op":"difference|change","baseId":"n0","currentId":"n1"}. Не суммируй ставки, средние и остатки. Не вычисляй среднее от средних.',
-  'Если вопрос допускает разные трактовки, верни {"kind":"clarify"}. Если сведения есть, но надёжный расчёт недоступен, верни {"kind":"unsupported"}. Если основания в отчёте нет, верни {"kind":"no_information"}. Добавляй массив observations на верхнем уровне только для новых наблюдений, нужных для ответа.',
+  'Если вопрос допускает разные трактовки, верни {"kind":"clarify"}. Если сведения есть, но надёжный расчёт недоступен, верни {"kind":"unsupported"}. Если основания в отчёте нет, верни {"kind":"no_information"}. Для расчёта обязательно добавь на верхнем уровне массив observations со всеми нужными операндами из mentions, которых ещё нет во входном массиве observations. План с ID из mentions без его наблюдения сервер вычислить не сможет.',
 ].join('\n')
 
 function resultWithBasis(status: TextReply['status'], text: string, items: Observation[], formula: string): TextReply {
@@ -348,7 +361,7 @@ function distinctGroups(items: Observation[]) {
     || (categories.size === 1 && periods.size === items.length && !periods.has(''))
 }
 
-function nonoverlappingPeriods(items: Observation[]) {
+function nonoverlappingPeriods(items: Pick<Observation, 'period'>[]) {
   const periods = [...new Set(items.map(item => periodKey(item.period)))]
   if (periods.length < 2) return true
   const calendar = periods.map(value => {
@@ -487,15 +500,25 @@ export async function textReport(
     if (ids.some(id => !input.available.has(id) && !cached?.some(item => item.id === id))) throw invalid()
     return calculateText(choice, items, resolved.complete, question)
   }
-  const parsed = extraction.safeParse(await choose(EXTRACT_PROMPT + '\nВерни {"quoteIds":["s0"],"observations":[]} с одним или двумя самыми содержательными фрагментами и наблюдениями.', input.payload))
-  if (!parsed.success) throw invalid()
-  const textContext = verifiedContext(text, parsed.data.observations, mentions, input.available, !input.payload.truncated)
+  let raw: unknown
+  try { raw = await choose(TEXT_ANALYSIS_PROMPT, input.payload) }
+  catch (error) {
+    if (!(error instanceof ReportError) || !['model_response','model_json'].includes(error.code)) throw error
+  }
+  const parsed = extraction.safeParse(raw)
+  const value = parsed.success ? parsed.data : {}
+  const observations = Array.isArray(value.observations) ? value.observations.slice(0, MAX_OBSERVATIONS) : []
+  const ids = Array.isArray(value.quoteIds) ? value.quoteIds.slice(0, MAX_OBSERVATIONS).flatMap(id => {
+    const checked = segmentId.safeParse(id)
+    return checked.success ? [checked.data] : []
+  }) : []
+  const textContext = verifiedContext(text, observations, mentions, input.available, !input.payload.truncated && parsed.success)
   const items = observationsFrom(text, mentions, textContext)
-  const cited = selectedQuotes(parsed.data.quoteIds, segments, input.visible)
+  const cited = selectedQuotes(ids, segments, input.visible).slice(0, 2)
   const narrative = cited.map(quote => quote.text).join(' ') || items[0]?.segment.text
   if (!narrative) {
-    if (parsed.data.quoteIds.length || parsed.data.observations.length || input.payload.truncated) throw invalid()
-    throw new ReportError('empty', 'Не найдено подтверждённых наблюдений.', 422)
+    return {title:'Сводка текста',narrative:'Не удалось подтвердить вывод по этому тексту. Можно задать конкретный вопрос по отчёту.',
+      facts:[],chart:null,rows:0,textContext}
   }
   const chart = buildChart(items)
   const warnings = []
