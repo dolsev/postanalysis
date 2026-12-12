@@ -53,7 +53,7 @@ export default function Page() {
   const [draft, setDraft] = useState('')
   const [tab, setTab] = useState<'file' | 'text'>('file')
   const [report, setReport] = useState<Dashboard | null>(null)
-  const [busy, setBusy] = useState<'' | 'analysis' | 'chat'>('')
+  const [busy, setBusy] = useState<'' | 'sheets' | 'analysis' | 'chat'>('')
   const [error, setError] = useState('')
   const [drag, setDrag] = useState(false)
   const [question, setQuestion] = useState('')
@@ -111,11 +111,11 @@ export default function Page() {
     }
     const job = new AbortController()
     active.current = job
-    setBusy('analysis')
     try {
       if (!/\.(xlsx|csv|txt)$/i.test(source.name)) throw new Error('Выберите файл CSV, XLSX или TXT.')
       if (source.size > FILE_LIMIT) throw new Error('Размер файла превышает 1 МБ.')
       setFile(source)
+      setBusy(!selected && /\.xlsx$/i.test(source.name) ? 'sheets' : 'analysis')
       const data = await submit<Dashboard | {sheets:string[]}>('analyze', source, job.signal, { sheet: selected })
       if (!job.signal.aborted) {
         if ('sheets' in data) {

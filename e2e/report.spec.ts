@@ -6,14 +6,19 @@ import { profileCSV } from '../lib/profile'
 test('выбор листа, ошибка и повтор, замена отчёта, текст', async ({page}) => {
   let selected = ''
   let failed = false
+  const sheetsResponse = Promise.withResolvers<void>()
+  const analysisResponse = Promise.withResolvers<void>()
   await page.route('**/api/analyze', async route => {
     const body = route.request().postData() ?? ''
-    if (body.includes('regions.xlsx') && !body.includes('name="sheet"'))
+    if (body.includes('regions.xlsx') && !body.includes('name="sheet"')) {
+      await sheetsResponse.promise
       return route.fulfill({json:{sheets:['Север','Юг']}})
+    }
     if (body.includes('name="sheet"')) {
       selected = body.includes('\r\nЮг\r\n') ? 'Юг' : 'Север'
       if (!failed) {
         failed = true
+        await analysisResponse.promise
         return route.fulfill({status:503,json:{message:'Облачная модель временно недоступна.'}})
       }
     } else selected = 'Текст'
@@ -27,8 +32,26 @@ test('выбор листа, ошибка и повтор, замена отчё
   })
   await page.goto('/')
   await expect(page.locator('input[type=file]')).toBeEnabled()
-  await page.locator('input[type=file]').setInputFiles('public/demo/regions.xlsx')
-  await page.getByLabel('Лист книги').selectOption('Юг')
+  const progress = page.getByRole('progressbar',{name:'Анализ отчёта'})
+  try {
+    await Promise.all([
+      page.waitForRequest('**/api/analyze'),
+      page.locator('input[type=file]').setInputFiles('public/demo/regions.xlsx'),
+    ])
+    await expect(page.getByRole('button',{name:'Выбрать файл',exact:true})).toBeVisible()
+    await expect(progress).toHaveCount(0)
+  } finally {
+    sheetsResponse.resolve()
+  }
+  const sheet = page.getByLabel('Лист книги')
+  await expect(sheet).toBeFocused()
+  await expect(progress).toHaveCount(0)
+  try {
+    await sheet.selectOption('Юг')
+    await expect(progress).toBeVisible()
+  } finally {
+    analysisResponse.resolve()
+  }
   await expect(page.getByRole('alert').filter({hasText:'временно недоступна'})).toBeVisible()
   await page.getByRole('button',{name:'Повторить',exact:true}).click()
   await expect(page.getByRole('heading',{name:'Юг',exact:true})).toBeVisible()
