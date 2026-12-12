@@ -64,10 +64,8 @@ it('передаёт в чат проверенный референт лиди�
 it('отличает отсутствие данных, неопределённость, неподдерживаемый расчёт и недействительную операцию', async () => {
   const profile = logistics()
   expect(await answer(profile, 'Кто руководит узлами?', async () => ({status:'no_information'}))).toMatchObject({status:'no_information',text:NO_INFORMATION})
-  expect(await answer(profile, 'Какой итог?', async () => ({status:'clarify',about:'metric'}))).toMatchObject({status:'limited',text:expect.stringContaining('Факт отправлений')})
-  const text = 'Гипотеза: меньший объём работы мог упростить выполнение плана.'
-  expect(await answer(profile, 'Почему Восток ближе к плану?', async () => ({text}))).toMatchObject({status:'answer',text})
-  expect(await answer(profile, 'Какие есть причины?', async () => ({status:'unsupported'}))).toMatchObject({status:'limited'})
+  expect(await answer(profile, 'Какой итог?', async () => ({status:'clarify',about:'metric'}))).toMatchObject({status:'clarify'})
+  expect(await answer(profile, 'Докажи причинность.', async () => ({status:'unsupported'}))).toMatchObject({status:'unsupported'})
   await expect(answer(profile, 'Какой итог?', async () => ({plan:{op:'sum',column:'c99'}}))).rejects.toMatchObject({code:'model_output',status:502})
 })
 
@@ -182,11 +180,5 @@ it('проверяет предложенную долю из двух явно 
     semantics: [{ column: 'c1', role: 'additive' }, { column: 'c2', role: 'additive' }] })
   const report = (inTime: string) => profileTable([['Точка', 'Отправлено', 'В срок'], ['А', '20', inTime], ['Б', '80', '60']])
   expect(await answer(report('20'), 'Доля доставленных в срок?', choose)).toMatchObject({ status: 'answer', text: expect.stringContaining('80%') })
-  expect(await answer(report('21'), 'Доля доставленных в срок?', choose)).toMatchObject({
-    status:'limited', text:expect.stringContaining('Максимум · В срок — 60.'), basis:expect.stringContaining('Исходные строки'),
-  })
-  const incomplete = profileTable([['Точка', 'Отправлено, шт.', 'В срок'], ['А', '20', '10'], ['Б', '80', '']])
-  expect(await answer(incomplete, 'Доля доставленных в срок?', choose)).toMatchObject({
-    status:'answer', text:expect.stringContaining('50%'), basis:expect.stringContaining('Расчёт выполнен только по строкам с заполненными парами'),
-  })
+  expect(await answer(report('21'), 'Доля доставленных в срок?', choose)).toMatchObject({ status: 'unsupported' })
 })

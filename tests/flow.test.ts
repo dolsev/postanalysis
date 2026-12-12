@@ -55,7 +55,7 @@ describe('CSV → сводка → вопрос', () => {
     const missing = await handle(req(),'chat', async()=>({status:'no_information'}))
     expect(await missing.json()).toMatchObject({ status: 'no_information', text: NO_INFORMATION })
     const unsupported = await handle(req(),'chat', async()=>({status:'unsupported'}))
-    expect(await unsupported.json()).toMatchObject({ status: 'limited', text: expect.stringContaining('Отправления') })
+    expect(await unsupported.json()).toMatchObject({ status: 'unsupported', text: expect.not.stringContaining(NO_INFORMATION) })
     const invented = await handle(req(),'chat', async()=>({plan:{op:'sum',column:'c99'}}))
     expect(invented.status).toBe(502)
   })

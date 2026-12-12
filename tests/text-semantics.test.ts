@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs'
 import { expect, it, vi } from 'vitest'
-import { NO_INFORMATION, ReportError } from '../lib/contracts'
+import { NO_INFORMATION, OFF_TOPIC, ReportError } from '../lib/contracts'
 import { MODEL_CONTEXT_LIMIT } from '../lib/provider'
 import { textContextSchema, textReport } from '../lib/text'
 
@@ -125,7 +125,7 @@ it('вычисляет долю только относительно прове
   expect(reply.referent?.observationIds).toEqual(['n1', 'n2'])
   const badRelation = observations.map(item => item.id === 'n2' ? { ...item, subsetOf: 'n0' } : item)
   expect(await textReport(prose, 'Какова доля?', async () =>
-    ({ observations: badRelation, reply: { kind: 'share', partId: 'n2' } }))).toMatchObject({ status: 'limited', basis: prose })
+    ({ observations: badRelation, reply: { kind: 'share', partId: 'n2' } }))).toMatchObject({ status: 'unsupported' })
 })
 
 it('восстанавливает меру, когда перед тире есть только явный новый период', async () => {
@@ -170,7 +170,7 @@ it('включает все прямо названные периоды и ис
   }))
   expect(direct).toMatchObject({ status: 'answer', text: 'Сумма — 2 700 отправлений.' })
   await expect(textReport(source, question, async () => ({ ...sum, anchorId: 's0' })))
-    .resolves.toMatchObject({ status: 'limited', basis: prose })
+    .resolves.toMatchObject({ status: 'no_information', text: NO_INFORMATION, basis: null })
 })
 
 it('считает в одном вызове без снимка, сохраняет историю вопросов и ответов', async () => {
@@ -228,8 +228,8 @@ it.each([
 ])('ограничивает неаддитивные показатели: %s', async (source, metric, unit, op) => {
   const rows = ['Север', 'Юг'].map((category, i) => ({ ...actual, id: 'n' + i, metric, unit, category }))
   const result = await textReport(source, 'Каков общий показатель?', async () => ({ observations: rows, reply: { ...sum, op } }))
-  expect(result).toMatchObject({ status: 'limited', basis: expect.stringContaining('Север') })
-  expect(result.basis).not.toContain('Расчёт:')
+  expect(result.status).toBe('unsupported')
+  expect(result.basis).toBeNull()
 })
 
 it('проверяет модальность независимо от маркировки модели, включая два упоминания в одной строке', async () => {
@@ -252,14 +252,8 @@ it('не складывает периоды с возможным перекр�
     ({ ...actual, ...fields, id: 'n' + i, metric: 'оборот' }))
   for (const [source, rows] of [[overlapping, periodData], [mixed, mixedData]] as const) {
     expect(await textReport(source, 'Каков общий итог?', async () => ({ observations: rows, reply: sum })))
-      .toMatchObject({ status: 'limited', basis: expect.any(String) })
+      .toMatchObject({ status: 'unsupported' })
   }
-  const source = 'План охвата на Севере — 40. План охвата на Юге — 70.'
-  const rows = ['Севере', 'Юге'].map((category, i) => ({ id:'n' + i, metric:'охвата', category }))
-  const provisional = await textReport(source, 'Какой общий план охвата?', async () => ({ observations: rows, reply: sum }))
-  expect(provisional).toMatchObject({
-    status:'limited', text:expect.stringContaining('сумма — 110.'), basis:expect.stringContaining('Расчёт: sum (40, 70).'),
-  })
 })
 
 it('учитывает масштаб единицы, даже если модель скопировала только валюту', async () => {
@@ -269,9 +263,7 @@ it('учитывает масштаб единицы, даже если моде
   const unit = dashboard.textContext.observations[0].unit
   expect(unit && source.slice(unit[0], unit[0] + unit[1])).toBe('тыс. руб.')
   expect(await textReport(source, 'Каков общий оборот?', async () =>
-    ({ reply: sum }), [], { context: dashboard.textContext })).toMatchObject({
-      status:'limited', basis:expect.stringContaining('40 тыс. руб.'),
-    })
+    ({ reply: sum }), [], { context: dashboard.textContext })).toMatchObject({ status: 'unsupported' })
 })
 
 it('не заимствует единицу у соседнего числа', async () => {
@@ -292,16 +284,72 @@ it('различает отсутствие данных, уточнение, н
   expect(await textReport(prose, question, async () => ({ reply: { kind: 'no_information' } })))
     .toMatchObject({ status: 'no_information', text: NO_INFORMATION, basis: null })
   for (const kind of ['clarify', 'unsupported']) {
-    expect(await textReport(prose, 'Почему отправления опоздали к получателям?', async () => ({ reply: { kind } })))
-      .toMatchObject({ status:'limited', basis:prose })
+    expect(await textReport(prose, question, async () => ({ reply: { kind } }))).toMatchObject({ status: kind })
   }
-  const text = 'Судя по данным, во вторник нагрузка могла повлиять на задержки.'
-  expect(await textReport(prose, 'Почему были задержки?', async () => ({ kind:'text', text, quoteIds:['s0'] })))
-    .toMatchObject({ status:'answer', text, basis:prose })
   await expect(textReport(prose, question, async () => ({ reply: { kind: 'quote', quoteIds: ['s99'] } })))
-    .resolves.toMatchObject({ status: 'limited', basis: null })
+    .resolves.toMatchObject({ status: 'no_information', text: NO_INFORMATION, basis: null })
   await expect(textReport(prose, question, async () => { throw new ReportError('unavailable', 'Тест.', 503) }))
     .rejects.toMatchObject({ code: 'unavailable', status: 503 })
+})
+
+it('объясняет изменение по исходным значениям и явно помечает гипотезу', async () => {
+  const text = 'Во вторник обработано больше отправлений (1 500 против 1 200). Повышенная нагрузка могла повлиять на задержки, но это гипотеза.'
+  const choose = vi.fn(async () => ({ kind: 'analytical', text, quoteIds: ['s0'] }))
+  expect(await textReport(prose, 'Что изменилось и чем могут объясняться задержки?', choose))
+    .toMatchObject({ status: 'answer', text, basis: prose, referent: { segmentIds: ['s0'], observationIds: [] } })
+  expect(choose).toHaveBeenCalledTimes(1)
+
+  const source = 'Во вторник обработано 1500 отправлений, причина роста не указана.'
+  const qualified = 'Во вторник обработано 1500 отправлений. Данных для объяснения роста нет.'
+  expect(await textReport(source, 'Что известно о росте и его причине?', async () => ({
+    kind: 'clarify', fallback: { text: qualified, quoteIds: ['s0'] },
+  }))).toMatchObject({ status: 'answer', text: qualified, basis: source })
+
+  const combined = 'В апреле прибыло 400 грузов. В мае прибыло 500 грузов. В отчёте рост связывают с расширением зоны доставки.'
+  const trend = 'В мае прибыло 500 грузов против 400 в апреле. По отчёту рост связан с расширением зоны доставки.'
+  expect(await textReport(combined, 'Как изменилась доставка и почему?', async () => ({
+    kind: 'analytical', text: trend, quoteIds: ['s0', 's1', 's2'],
+  }))).toMatchObject({ status: 'answer', text: trend, basis: combined, referent: { segmentIds: ['s0', 's1'] } })
+})
+
+it('объясняет смешанные меры при невозможности расчёта и отдаёт приоритет точному результату', async () => {
+  const source = 'Север: оборот 40 USD. Юг: оборот 70 руб.'
+  const mixed = [{ category: 'Север', unit: 'USD' }, { category: 'Юг', unit: 'руб.' }].map((fields, i) =>
+    ({ ...actual, ...fields, id: 'n' + i, metric: 'оборот' }))
+  const text = 'На Севере оборот составил 40 USD, на Юге — 70 руб. Для общей суммы нужен курс пересчёта.'
+  const choose = vi.fn(async () => ({ ...sum, observations: mixed, fallback: { text, quoteIds: ['s0', 's1'] } }))
+  expect(await textReport(source, 'Какой общий оборот?', choose))
+    .toMatchObject({ status: 'answer', text, basis: 'Север: оборот 40 USD. Юг: оборот 70 руб.' })
+  expect(choose).toHaveBeenCalledTimes(1)
+  const exact = await textReport(prose, 'Сколько отправлений обработано?', async () => ({
+    reply: sum, observations, fallback: { text: 'Объём вырос во вторник.', quoteIds: ['s0'] },
+  }))
+  expect(exact).toMatchObject({ status: 'answer', text: 'Сумма — 2 700 отправлений.', basis: expect.stringContaining('Расчёт') })
+})
+
+it('проверяет основания аналитического ответа и точные числовые ссылки', async () => {
+  const question = 'Что изменилось во вторник?'
+  const reply = { kind: 'analytical', text: 'Во вторник обработано 999 отправлений.', quoteIds: ['s0'] }
+  expect(await textReport(prose, question, async () => reply))
+    .toMatchObject({ status: 'answer', text: prose, basis: prose })
+  expect(await textReport(prose, question, async () => ({ ...reply, text: 'Во вторник нагрузка выросла на 200%.' })))
+    .toMatchObject({ status: 'answer', text: prose, basis: prose })
+  await expect(textReport(prose, question, async () => ({ ...reply, quoteIds: ['s99'] })))
+    .rejects.toMatchObject({ code: 'model_output', status: 502 })
+  await expect(textReport(prose, question, async () => ({ ...sum, anchorId: 'n99' })))
+    .rejects.toMatchObject({ code: 'model_output', status: 502 })
+
+  const source = '2026-02-12 показатель Q1 снизился на -1.5%.'
+  const text = 'На 12.02.2026 для Q1 зафиксировано отрицательное изменение −1,5 %.'
+  expect(await textReport(source, 'Что известно о динамике Q1?', async () => ({ ...reply, text })))
+    .toMatchObject({ status: 'answer', text, basis: source })
+  expect(await textReport(source, 'Что известно о динамике Q2?', async () => ({ ...reply, text: text.replace('Q1', 'Q2') })))
+    .toMatchObject({ status: 'answer', text: source, basis: source })
+})
+
+it('направляет посторонний запрос обратно к отчёту', async () => {
+  expect(await textReport(prose, 'Дай рецепт борща', async () => ({ kind: 'off_topic' })))
+    .toMatchObject({ status: 'clarify', text: OFF_TOPIC, basis: null })
 })
 
 it('при ошибке формы отвечает прямой цитатой и не принимает историю за источник', async () => {
@@ -311,7 +359,7 @@ it('при ошибке формы отвечает прямой цитатой 
     .toMatchObject({ status: 'answer', text: source, basis: source })
   expect(await textReport(source, 'Кто директор компании?', choose, [
     { question: 'Кто директор компании?', answer: 'Ольга Громова.' },
-  ])).toMatchObject({ status: 'limited', basis: null })
+  ])).toMatchObject({ status: 'no_information', text: NO_INFORMATION, basis: null })
   expect(await textReport('Руководитель проекта: не указан.', 'Кто руководитель проекта?', choose))
     .toMatchObject({ status: 'no_information', text: NO_INFORMATION, basis: null })
   expect(await textReport('Руководитель проекта не указан.', 'Кто руководитель проекта?', async () =>
@@ -329,4 +377,10 @@ it('ограничивает сериализованный контекст п�
   })
   expect(await textReport(long, 'Что произошло?', choose, history)).toMatchObject({ status: 'limited' })
   expect(choose).toHaveBeenCalledTimes(1)
+  expect(await textReport(long, 'Что произошло?', async () => ({
+    kind: 'analytical', text: 'Узел отчитался.', quoteIds: ['s0'],
+  }), history)).toMatchObject({ status: 'limited', text: 'Вывод по доступной части отчёта. Узел отчитался.' })
+  expect(await textReport(long, 'Что произошло?', async () => ({
+    kind: 'analytical', text: 'Узел отчитался 99 раз.', quoteIds: ['s0'],
+  }), history)).toMatchObject({ status: 'limited', text: expect.stringContaining('Вывод по доступной части отчёта.') })
 })
