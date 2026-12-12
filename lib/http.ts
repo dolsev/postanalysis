@@ -4,7 +4,7 @@ import { z } from 'zod'
 import { workbook } from './workbook'
 import { textReport, textContextSchema, textReferentSchema } from './text'
 import { profileCSV, profileTable } from './profile'
-import { cloudflare, type Choose } from './provider'
+import { cloudflare, type Choose, type ModelUsage } from './provider'
 import { readContext, reportBinding, signContext } from './report-context'
 
 async function readForm(req: Request) {
@@ -36,17 +36,23 @@ export async function handle(req: Request, action: 'analyze' | 'chat', choose: C
   let size = 0
   let modelCalls = 0
   let modelDuration = 0
-  let tokenUsage: { inputTokens: number; outputTokens: number } | undefined
+  let tableMode: 'FULL_DATA' | 'SAMPLED_DATA' | undefined
+  let tokenUsage: ModelUsage | undefined
   const headers = { 'Cache-Control': 'no-store', 'X-Request-ID': id }
   let code = 'ok'
   const model: Choose = async (instructions, data) => {
     const before = performance.now()
+    if (data && typeof data === 'object' && 'mode' in data && (data.mode === 'FULL_DATA' || data.mode === 'SAMPLED_DATA'))
+      tableMode = data.mode
     modelCalls++
     try {
       return await choose(instructions, data, { signal: req.signal, onUsage: usage => {
-        tokenUsage ??= { inputTokens: 0, outputTokens: 0 }
+        tokenUsage ??= { inputTokens: 0, outputTokens: 0, estimatedNeurons: 0 }
         tokenUsage.inputTokens += usage.inputTokens
         tokenUsage.outputTokens += usage.outputTokens
+        tokenUsage.estimatedNeurons += usage.estimatedNeurons
+        if (usage.reasoningTokens !== undefined)
+          tokenUsage.reasoningTokens = (tokenUsage.reasoningTokens ?? 0) + usage.reasoningTokens
       } })
     } finally { modelDuration += performance.now() - before }
   }
@@ -124,7 +130,7 @@ export async function handle(req: Request, action: 'analyze' | 'chat', choose: C
     code = e.code
     return Response.json({ code, message: e.message }, { status: e.status, headers })
   } finally {
-    console.info(JSON.stringify({ id, action, code, size, parseMs, modelCalls, modelMs: Math.round(modelDuration), ...tokenUsage, totalMs: Math.round(performance.now() - start) }))
+    console.info(JSON.stringify({ id, action, code, size, parseMs, tableMode, modelCalls, modelMs: Math.round(modelDuration), ...tokenUsage, totalMs: Math.round(performance.now() - start) }))
   }
 }
 

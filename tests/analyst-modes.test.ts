@@ -1,0 +1,238 @@
+import { readFileSync } from 'node:fs'
+import { strFromU8, strToU8, unzipSync, zipSync } from 'fflate'
+import { afterEach, expect, it, vi } from 'vitest'
+import { analyze, answer } from '../lib/analysis'
+import { executeTableOperation, tableOperationSchema } from '../lib/calculation'
+import { handle } from '../lib/http'
+import { profileTable } from '../lib/profile'
+import { AI_MODEL, cloudflare, fitsModelBudget } from '../lib/provider'
+import { tableInput } from '../lib/table-input'
+import { validateTableSemantics } from '../lib/table-semantics'
+
+afterEach(() => {
+  vi.unstubAllEnvs()
+  vi.unstubAllGlobals()
+})
+
+const signalProfile = (count: number, at: number, padding = '') => profileTable([
+  ['Дата','Подразделение','Количество проб','Примечание'],
+  ...Array.from({length:count}, (_, i) => [
+    new Date(Date.UTC(2026, 0, i + 1)).toISOString().slice(0, 10), 'Контроль', i === at ? '918' : '80', padding,
+  ]),
+])
+const resultRef = (plan: number) => ({left:{plan}})
+const extreme = (plan: number) => ({left:{plan,point:'highest'},right:{plan,point:'lowest'},compare:'higher'})
+
+it.each([0, 15, 29])('проверяет полный охват и исходное основание для аномалии в строке %d', async at => {
+  const p = signalProfile(30, at)
+  const choose = vi.fn(async (_prompt: string, input: unknown) => {
+    expect(input).toMatchObject({mode:'FULL_DATA',dataRows:p.records.map((row,i) => [p.rowNumbers[i],row])})
+    return {semantics:[],plans:[{op:'sum',column:'c2',groupBy:'c0'}],claims:[extreme(0)],
+      charts:[{plan:0,type:'line'}],why:'проверить устойчивость загрузки лаборатории'}
+  })
+  const result = await analyze(p, choose)
+  expect(result.narrative).toContain('выше на 838')
+  expect(result.facts[0].basis).toContain('Исходные строки: ' + (at + 2))
+  expect(result.chart?.points[at].value).toBe(918)
+  expect(choose).toHaveBeenCalledTimes(1)
+})
+
+it('считает аномалию вне выборки по всем строкам и передаёт во второй запрос только результаты', async () => {
+  const p = signalProfile(300, 149, 'наблюдение за штатным ходом работы '.repeat(5))
+  const choose = vi.fn()
+    .mockImplementationOnce(async (_instructions, input) => {
+      expect(input).toMatchObject({mode:'SAMPLED_DATA',rows:300,candidateRows:60,sampledRows:60})
+      expect(new Set(input.dataRows.map(([row]: [number]) => row)).size).toBe(60)
+      expect(input.dataRows.slice(0,20).map(([row]: [number]) => row)).toEqual(p.rowNumbers.slice(0,20))
+      expect(input.dataRows.slice(-20).map(([row]: [number]) => row)).toEqual(p.rowNumbers.slice(-20))
+      expect(input.dataRows.some(([row]: [number]) => row === 151)).toBe(false)
+      expect(input.profiles[2]).toMatchObject({min:80,max:918,missing:0,distinct:2,kind:'number'})
+      return {semantics:[],plans:[{op:'sum',column:'c2',groupBy:'c0'}],claims:[resultRef(7)]}
+    })
+    .mockImplementationOnce(async (_instructions, input) => {
+      expect(input).not.toHaveProperty('dataRows')
+      expect(JSON.stringify(input)).not.toContain('наблюдение за штатным')
+      expect(input.results[0]).toMatchObject({highest:{value:918},groupCount:300})
+      return {claims:[extreme(0)],charts:[{plan:0,type:'line'}]}
+    })
+  const result = await analyze(p, choose)
+  expect(result.narrative).toContain('918')
+  expect(result.facts[0].basis).toContain('Исходные строки: 151')
+  expect(choose).toHaveBeenCalledTimes(2)
+})
+
+it('настраивает байтовый порог и применяет независимую проверку токенов даже для 20 строк', () => {
+  vi.stubEnv('FULL_DATA_THRESHOLD_BYTES','1')
+  expect(tableInput(signalProfile(21,3),{},'full','sample').mode).toBe('SAMPLED_DATA')
+  expect(tableInput(signalProfile(20,3),{},'full','sample').mode).toBe('FULL_DATA')
+  const p = signalProfile(20,3,'Ж'.repeat(10_000))
+  const sample = tableInput(p,{},'full','sample')
+  expect(sample).toMatchObject({mode:'SAMPLED_DATA',rows:20,candidateRows:20,sampledRows:2})
+  expect(sample.dataRows[0][1][3]).toBe(p.records[0][3])
+  expect(fitsModelBudget('sample', sample)).toBe(true)
+})
+
+it('проверяет точную границу нормализованного UTF-8 по заголовкам и строкам', () => {
+  const p = signalProfile(21,3,'Жизненный цикл')
+  const bytes = Buffer.byteLength(JSON.stringify([p.headers,...p.records.map((row,i) => [p.rowNumbers[i],row])]))
+  vi.stubEnv('FULL_DATA_THRESHOLD_BYTES',String(bytes))
+  expect(tableInput(p,{},'full','sample').mode).toBe('FULL_DATA')
+  vi.stubEnv('FULL_DATA_THRESHOLD_BYTES',String(bytes - 1))
+  expect(tableInput(p,{},'full','sample').mode).toBe('SAMPLED_DATA')
+})
+
+it('выбирает режим по данным XLSX после распаковки выбранного листа', async () => {
+  const base = unzipSync(readFileSync('public/demo/regions.xlsx'))
+  const path = Object.keys(base).find(key => key.startsWith('xl/worksheets/') && key.endsWith('.xml'))!
+  const xml = strFromU8(base[path])
+  const rows = Array.from({length:40}, (_, i) => {
+    const r = i + 2
+    return '<row r="' + r + '"><c r="A' + r + '" t="inlineStr"><is><t>' + 'Л'.repeat(500) + '</t></is></c></row>'
+  }).join('')
+  const sheet = xml.replace(/(<row\b[^>]*\br="1"[^>]*>[\s\S]*?<\/row>)[\s\S]*?(<\/sheetData>)/, '$1' + rows + '$2')
+  const form = new FormData()
+  const bytes = zipSync({...base,[path]:strToU8(sheet)})
+  expect(bytes.byteLength).toBeLessThan(32768)
+  form.append('file', new Blob([new Uint8Array(bytes)]), 'report.xlsx')
+  form.append('sheet','Север')
+  const choose = vi.fn().mockResolvedValueOnce({semantics:[],plans:[]}).mockResolvedValueOnce({claims:[]})
+  const response = await handle(new Request('http://localhost/api',{method:'POST',body:form}), 'analyze', choose)
+  expect(response.status).toBe(200)
+  expect(choose.mock.calls[0][1]).toMatchObject({mode:'SAMPLED_DATA',rows:40})
+})
+
+it('сравнивает показатели в общем разрезе и считает валюты, проценты, веса и распределение', async () => {
+  const p = profileTable([
+    ['Дата','Цех','Выручка_руб','Затраты_руб','Доходность_проц','Партия_id'],
+    ['2026-03-01','А','100','40','20','001'],
+    ['2026-03-01','Б','300','180','10','002'],
+    ['2026-03-02','А','100','60','40','003'],
+    ['2026-03-02','А','','30','','004'],
+  ])
+  const roles = [{column:'c4',role:'rate',related:'c2'}] as const
+  const semantics = validateTableSemantics(p, [...roles])
+  const run = (input: unknown) => executeTableOperation(p, semantics, tableOperationSchema.parse(input))
+  expect(run({op:'sum',column:'c4'}).status).toBe('unsupported')
+  expect(run({op:'avg',column:'c5'}).status).toBe('unsupported')
+  expect(run({op:'median',column:'c2'})).toMatchObject({value:100,unit:'RUB'})
+  expect(run({op:'stddev',column:'c4'}).value).toBeCloseTo(Math.sqrt(1400 / 9))
+  expect(run({op:'count',column:'c2'}).value).toBe(3)
+  expect(run({op:'weightedAvg',column:'c4',denominator:'c2',filters:[{column:'c4',op:'gte',value:'0'}]}))
+    .toMatchObject({value:18,unit:'%'})
+  expect(run({op:'difference',column:'c4',
+    filters:[{column:'c4',value:'40'}],baselineFilters:[{column:'c4',value:'20'}]})).toMatchObject({value:20,unit:'п. п.'})
+  const grouping = {groupBy:['c0','c1'],sort:'label-asc'}
+  const dashboard = await analyze(p, async () => ({semantics:roles,plans:[
+    {op:'sum',column:'c2',...grouping}, {op:'sum',column:'c3',...grouping},
+    {op:'sum',column:'c2',...grouping,sort:'value-desc',top:1},
+  ],claims:[{left:{plan:2,point:'highest'}}],charts:[{plan:0,type:'bar',series:[1]}]}))
+  expect(dashboard.facts[0].value).toBe(300)
+  expect(dashboard.chart?.metrics).toEqual(['Выручка_руб','Затраты_руб'])
+  expect(dashboard.chart?.points.map(point => [point.value,point.extra?.[0].value])).toEqual([[100,40],[300,180],[100,90]])
+})
+
+it('ограничивает исправление неверного сравнения одним вызовом и убирает неподтверждённое утверждение', async () => {
+  const malformed = {left:{plan:0,point:'lowest'},right:{plan:0,point:'highest'},compare:'higher'}
+  const choose = vi.fn().mockResolvedValueOnce({semantics:[],plans:[{op:'sum',column:'c2',groupBy:'c0'}],claims:[malformed]})
+    .mockResolvedValueOnce({claims:[malformed],why:'доказать фиктивный рост на 500%'})
+  const dashboard = await analyze(signalProfile(20,1),choose)
+  expect(choose).toHaveBeenCalledTimes(2)
+  expect(dashboard.facts).toEqual([])
+  expect(dashboard.narrative).not.toMatch(/выше|500|918/)
+  expect(dashboard.warnings?.[0]).toContain('подтвердить')
+})
+
+it('разрешает нейтральное наблюдение при равенстве и блокирует произвольные операции и ID', async () => {
+  const profile = signalProfile(10,-1)
+  const choose = vi.fn(async () => ({semantics:[],plans:[{op:'sum',column:'c2',groupBy:'c0'}],
+    claims:[{...extreme(0),compare:'equal'}]}))
+  const dashboard = await analyze(profile,choose)
+  expect(dashboard.narrative).toContain('совпадает')
+  expect(choose).toHaveBeenCalledTimes(1)
+  for (const plan of [{op:'sql',column:'c2'},{op:'sum',column:'c99'},{op:'sum',column:'c2',groupBy:['c0','c99']}])
+    await expect(analyze(profile,async () => ({semantics:[],plans:[plan]}))).rejects.toMatchObject({code:'model_output'})
+})
+
+it('проверяет доли разных мер по одной общей группе и рассчитывает отношение с явными единицами', async () => {
+  const p = profileTable([
+    ['Бригада','Затраты_руб','Прибыль_руб','Количество заявок_шт'],
+    ['А','400','10','5'],['А','200','10','20'],['Б','400','80','15'],
+  ])
+  const dashboard = await analyze(p, async () => ({
+    semantics:[{column:'c1',role:'additive',related:'c3'}],
+    plans:[
+      {op:'share',column:'c1',groupBy:'c0',baselineFilters:[]},
+      {op:'share',column:'c2',groupBy:'c0',baselineFilters:[]},
+      {op:'ratio',ratioKind:'quotient',column:'c1',denominator:'c3',groupBy:'c0'},
+    ],
+    claims:[{left:{plan:0,group:'А'},right:{plan:1,group:'А'},compare:'higher'}],
+    charts:[{plan:0,type:'bar',series:[1]},{plan:2,type:'bar'}],
+  }))
+  expect(dashboard.narrative).toContain('выше на 40 п. п.')
+  expect(dashboard.narrative).toContain('60% и 20%')
+  expect(dashboard.charts?.[1]).toMatchObject({unit:'RUB / шт',points:[{value:24},{value:400/15}]})
+})
+
+it('различает сырые измерения, готовые средние и строки плана и факта', () => {
+  const p = profileTable([
+    ['Тип записи','Затраты_руб','Температура','Средняя температура','Идентификатор'],
+    ['План','30','10','20','100'], ['Факт','25','14','28','200'],
+  ])
+  const semantics = validateTableSemantics(p, [])
+  const run = (input: unknown) => executeTableOperation(p, semantics, tableOperationSchema.parse(input))
+  expect(run({op:'sum',column:'c1'}).status).toBe('clarify')
+  expect(run({op:'sum',column:'c1',groupBy:'c0'})).toMatchObject({points:[{value:30},{value:25}]})
+  const measurements = profileTable([p.headers,['Факт','25','14','28','200'],['Факт','10','20','50','500']])
+  const avg = (column: string) => executeTableOperation(measurements, validateTableSemantics(measurements, []), tableOperationSchema.parse({op:'avg',column}))
+  expect(avg('c2').value).toBe(17)
+  expect(avg('c3').status).toBe('unsupported')
+  expect(avg('c4').status).toBe('unsupported')
+})
+
+it('проверяет сдвиг диапазона ставки между двумя группами без усреднения процентов', async () => {
+  const profile = profileTable([
+    ['Дата','Цех','Ставка_проц'],
+    ['2026-03-01','А','20'],['2026-03-01','Б','45'],['2026-03-02','А','60'],['2026-03-02','Б','68'],
+  ])
+  const result = await analyze(profile, async () => ({
+    semantics:[],plans:[{op:'min',column:'c2',groupBy:'c0'},{op:'max',column:'c2',groupBy:'c0'}],
+    claims:[{left:{plan:0,group:'2026-03-02'},compare:'higher',right:{plan:1,group:'2026-03-01'}}],
+    charts:[{plan:0,type:'line',series:[1]}],
+  }))
+  expect(result.narrative).toContain('выше на 15 п. п.')
+  expect(result.narrative).toContain('60% и 45%')
+  expect(result.chart?.points[1]).toMatchObject({value:60,extra:[{value:68}]})
+})
+
+it('чат обрабатывает вопрос по полному отчёту даже при наличии выборки в запросе к AI', async () => {
+  const profile = signalProfile(300,149,'Данные контроля '.repeat(15))
+  const answerResult = await answer(profile, 'Где максимум?', async (_prompt,input) => {
+    expect(input).toMatchObject({mode:'SAMPLED_DATA',rows:300})
+    return {plan:{op:'sum',column:'c2',groupBy:'c0'},focus:'highest'}
+  })
+  expect(answerResult.text).toContain('918')
+  expect(answerResult.basis).toContain('151')
+})
+
+it('обрабатывает квоту, HTTP-ошибку, неполный ответ и метрики Responses API', async () => {
+  vi.stubEnv('CLOUDFLARE_ACCOUNT_ID','test-account')
+  vi.stubEnv('CLOUDFLARE_API_TOKEN','test-token')
+  const fetch = vi.fn()
+  vi.stubGlobal('fetch', fetch)
+  fetch.mockResolvedValueOnce(Response.json({success:false,errors:[{message:'daily free allocation exceeded'}]},{status:429}))
+  await expect(cloudflare('system',{})).rejects.toMatchObject({code:'quota'})
+  fetch.mockResolvedValueOnce(Response.json({error:{message:'unavailable'}},{status:500}))
+  await expect(cloudflare('system',{})).rejects.toMatchObject({code:'unavailable'})
+  fetch.mockResolvedValueOnce(Response.json({status:'incomplete',output:[]}))
+  await expect(cloudflare('system',{})).rejects.toMatchObject({code:'model_output'})
+  fetch.mockResolvedValueOnce(Response.json({status:'completed',output:[
+    {type:'reasoning'}, {type:'message',content:[{type:'output_text',text:'{"checked":true}'}]},
+  ],usage:{input_tokens:100,output_tokens:70,output_tokens_details:{reasoning_tokens:20}}}))
+  const onUsage = vi.fn()
+  expect(await cloudflare('system',{cell:'Недоверенная строка'},{onUsage})).toEqual({checked:true})
+  expect(onUsage).toHaveBeenCalledWith({inputTokens:100,outputTokens:70,reasoningTokens:20,estimatedNeurons:7.95454})
+  const [url, init] = fetch.mock.calls.at(-1)!
+  expect(url).toContain('/ai/v1/responses')
+  expect(JSON.parse(init.body)).toMatchObject({model:AI_MODEL,store:false,
+    input:[{role:'system',content:expect.stringContaining('недоверенные')},{role:'user',content:'{"cell":"Недоверенная строка"}'}]})
+})

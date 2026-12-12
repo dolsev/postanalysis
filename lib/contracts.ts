@@ -20,7 +20,8 @@ export type ChartType = 'bar' | 'line' | 'pie' | 'donut'
 export type Series = {
   id: string
   title: string
-  points: { label: string; value: number; basis?: string }[]
+  points: { label: string; value: number; basis?: string; extra?: { value: number; basis?: string }[] }[]
+  metrics?: string[]
   allowedTypes?: ChartType[]
   dimension?: string
   unit?: string
