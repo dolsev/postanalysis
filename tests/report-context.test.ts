@@ -44,7 +44,7 @@ it('повторно использует семантику при чате б�
   const choose = vi.fn(async (_prompt: string, data: unknown) => {
     expect(data).toMatchObject({ userContext: 'Отчёт по складам' })
     return { domain: 'logistics', semantics: [{ column: 'c1', role: 'additive' }],
-      plans: [{ op: 'sum', column: 'c1' }], hero: [0] }
+      plans: [{ op: 'sum', column: 'c1' }], claims: [{ plan: 0 }] }
   })
   const analyzed = await handle(upload(source, { context: 'Отчёт по складам' }), 'analyze', choose)
   expect(analyzed.status).toBe(200)

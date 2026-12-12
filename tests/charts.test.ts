@@ -33,7 +33,7 @@ it('валидирует три выбранных моделью графика
       {op:'sum',column:'c1',groupBy:'c2'},
       {op:'sum',column:'c1',groupBy:'c3'},
     ],
-    hero:[0],
+    claims:[{plan:0,point:'highest'}],
     charts:[
       {plan:1,type:'bar'},
       {plan:2,type:'line'},

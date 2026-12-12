@@ -11,6 +11,7 @@ export const NO_INFORMATION = 'В этом отчете нет такой инф
 export type ChatStatus = 'answer' | 'clarify' | 'no_information' | 'unsupported' | 'limited'
 export type ChatResult = { status: ChatStatus; text: string; basis: string | null }
 export type ChatReply = ChatResult & { chatContext?: string }
+export type ChatHistoryEntry = { question: string; answer?: string }
 
 export class ReportError extends Error {
   constructor(public code: string, message: string, public status = 400) { super(message) }

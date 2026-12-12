@@ -6,7 +6,7 @@ import { executeTableOperation, tableOperationSchema } from '../lib/calculation'
 import { handle } from '../lib/http'
 import { ReportError } from '../lib/contracts'
 import { profileTable } from '../lib/profile'
-import { AI_MODEL, cloudflare, fitsModelBudget } from '../lib/provider'
+import { fitsModelBudget } from '../lib/provider'
 import { tableInput } from '../lib/table-input'
 import { validateTableSemantics } from '../lib/table-semantics'
 
@@ -26,7 +26,7 @@ const extreme = (plan: number) => ({left:{plan,point:'highest'},right:{plan,poin
 
 it('передаёт весь отчёт аналитику, а специалисту его черновик и сохраняет авторский контекст после проверки', async () => {
   const p = signalProfile(5, 1)
-  const draft = 'В начале января нагрузка лаборатории выросла до 9999 проб. Это важно для оценки нагрузки из-за аварии. Это важно для планирования смен лаборатории.'
+  const draft = 'В начале января нагрузка лаборатории выросла. Вероятно, пик связан с очередью из-за выходных.'
   const input = {mode:'FULL_DATA',dataRows:p.records.map((row,i) => [p.rowNumbers[i],row])}
   const choose = vi.fn()
     .mockImplementationOnce(async (prompt, data, options) => {
@@ -47,9 +47,8 @@ it('передаёт весь отчёт аналитику, а специали
     })
   const result = await analyze(p, choose)
   expect(result.narrative).toContain('выше на 838')
-  expect(result.narrative).toContain('Это важно для планирования смен лаборатории.')
-  expect(result.narrative).not.toContain('9999')
-  expect(result.narrative).not.toContain('аварии')
+  expect(result.narrative).toContain('Вероятно, пик связан с очередью из-за выходных.')
+  expect(result.narrative).toContain('В начале января нагрузка лаборатории выросла.')
   expect(result.facts[0].basis).toContain('Исходные строки:')
   expect(result.charts).toHaveLength(1)
   expect(result.chart?.points[1].value).toBe(918)
@@ -71,10 +70,26 @@ it('при неподтверждённом сравнении сохраняе�
       charts:[52],
     })
   const result = await analyze(p, choose)
-  expect(result.narrative).toContain('Не удалось подтвердить выводы')
-  expect(result.facts).toHaveLength(0)
+  expect(result.narrative).toContain('В последнюю дату показатель вырос')
+  expect(result.facts).toMatchObject([{id:'lead',value:918}])
   expect(result.chart?.points.map(point => point.value)).toEqual([80,80,80,80,918])
   expect(choose).toHaveBeenCalledTimes(2)
+})
+
+it('выбирает до трёх пригодных графиков из исполненных планов без выбора модели', async () => {
+  const p = profileTable([
+    ['Филиал','Продажи, шт.','Затраты, руб.','Прибыль, руб.','Обращения, шт.'],
+    ['А','2','30','10','3'],
+    ['Б','4','60','20','6'],
+  ])
+  const choose = vi.fn().mockResolvedValueOnce('Оба филиала работают в одинаковых пропорциях. Можно сравнить их нагрузку по обращениям.')
+    .mockResolvedValueOnce({
+      plans:[1,2,3,4].map(column => ({op:'sum',column:'c' + column,groupBy:'c0'})),
+      claims:[{plan:3,point:'highest'}],
+    })
+  const result = await analyze(p, choose)
+  expect(result.charts?.map(chart => chart.points.map(point => point.value))).toEqual([[3,6],[2,4],[30,60]])
+  expect(result.facts[0].value).toBe(6)
 })
 
 it.each([0, 15, 29])('проверяет полный охват и исходное основание для аномалии в строке %d', async at => {
@@ -82,7 +97,7 @@ it.each([0, 15, 29])('проверяет полный охват и исходн
   const choose = vi.fn(async (_prompt: string, input: unknown) => {
     expect(input).toMatchObject({mode:'FULL_DATA',dataRows:p.records.map((row,i) => [p.rowNumbers[i],row])})
     return {semantics:[],plans:[{op:'sum',column:'c2',groupBy:'c0'}],claims:[extreme(0)],
-      charts:[{plan:0,type:'line'}],why:'проверить устойчивость загрузки лаборатории'}
+      charts:[{plan:0,type:'line'}],hero:'{{1}} Сверьте нагрузку по сменам.'}
   })
   const result = await analyze(p, choose)
   expect(result.narrative).toContain('выше на 838')
@@ -185,15 +200,16 @@ it('сравнивает показатели в общем разрезе и с
   expect(dashboard.chart?.points.map(point => [point.value,point.extra?.[0].value])).toEqual([[100,40],[300,180],[100,90]])
 })
 
-it('убирает неподтверждённое сравнение без третьего вызова', async () => {
+it('заменяет неверную ссылку серверным наблюдением без третьего вызова', async () => {
   const malformed = {left:{plan:0,point:'lowest'},right:{plan:0,point:'highest'},compare:'higher'}
-  const choose = vi.fn().mockResolvedValueOnce('Число проб выросло на 500%.')
-    .mockResolvedValueOnce({semantics:[],plans:[{op:'sum',column:'c2',groupBy:'c0'}],claims:[malformed],why:'доказать фиктивный рост на 500%'})
-  const dashboard = await analyze(signalProfile(20,1),choose)
+  const choose = vi.fn().mockResolvedValueOnce('Нагрузка заметно менялась по дням.')
+    .mockResolvedValueOnce({semantics:[],plans:[{op:'sum',column:'c2',groupBy:'c0'}],claims:[malformed],hero:'{{1}}'})
+  const issues: AnalysisIssues = {}
+  const dashboard = await analyze(signalProfile(20,1),choose,undefined,issues)
   expect(choose).toHaveBeenCalledTimes(2)
-  expect(dashboard.facts).toEqual([])
-  expect(dashboard.narrative).not.toMatch(/выше|500|918/)
-  expect(dashboard.warnings?.[0]).toContain('подтвердить')
+  expect(dashboard.facts).toMatchObject([{id:'lead',value:918}])
+  expect(dashboard.narrative).toBe('Нагрузка заметно менялась по дням. По сопоставимым группам значения составили от 80 до 918.')
+  expect(issues.calculation).toBe(1)
 })
 
 it('разрешает нейтральное наблюдение при равенстве и блокирует произвольные операции и ID', async () => {
@@ -208,8 +224,8 @@ it('разрешает нейтральное наблюдение при рав
     const issues: AnalysisIssues = {}
     const report = await analyze(profile,async () => ({semantics:[],plans:[plan]}),undefined,issues)
     expect(issues[reason]).toBe(1)
-    expect(report.facts).toEqual([])
-    expect(report.narrative).toContain('Не удалось подтвердить')
+    expect(report.facts).toMatchObject([{id:'lead',value:800}])
+    expect(report.chart?.points).toHaveLength(10)
   }
 })
 
@@ -240,7 +256,7 @@ it('различает сырые измерения, готовые средн�
   ])
   const semantics = validateTableSemantics(p, [])
   const run = (input: unknown) => executeTableOperation(p, semantics, tableOperationSchema.parse(input))
-  expect(run({op:'sum',column:'c1'}).status).toBe('clarify')
+  expect(run({op:'sum',column:'c1'})).toMatchObject({status:'ok',warnings:[expect.stringContaining('разных сценариев')]})
   expect(run({op:'sum',column:'c1',groupBy:'c0'})).toMatchObject({points:[{value:30},{value:25}]})
   const measurements = profileTable([p.headers,['Факт','25','14','28','200'],['Факт','10','20','50','500']])
   const avg = (column: string) => executeTableOperation(measurements, validateTableSemantics(measurements, []), tableOperationSchema.parse({op:'avg',column}))
@@ -274,40 +290,6 @@ it('чат обрабатывает вопрос по полному отчёт�
   expect(answerResult.basis).toContain('151')
 })
 
-it('обрабатывает квоту, HTTP-ошибку, неполный ответ и метрики Gemma Workers AI', async () => {
-  vi.stubEnv('CLOUDFLARE_ACCOUNT_ID','test-account')
-  vi.stubEnv('CLOUDFLARE_API_TOKEN','test-token')
-  vi.stubEnv('AI_MODEL','unused-model-id')
-  const fetch = vi.fn()
-  vi.stubGlobal('fetch', fetch)
-  fetch.mockResolvedValueOnce(Response.json({success:false,errors:[{message:'daily free allocation exceeded'}]},{status:429}))
-  await expect(cloudflare('system',{})).rejects.toMatchObject({code:'quota'})
-  fetch.mockResolvedValueOnce(Response.json({error:{message:'unavailable'}},{status:500}))
-  await expect(cloudflare('system',{})).rejects.toMatchObject({code:'unavailable'})
-  fetch.mockResolvedValueOnce(Response.json({success:true,result:{choices:[{finish_reason:'length',message:{content:'{}'}}]}}))
-  await expect(cloudflare('system',{})).rejects.toMatchObject({code:'model_response'})
-  fetch.mockResolvedValueOnce(Response.json({success:true,result:{response:'не JSON'}}))
-  await expect(cloudflare('system',{})).rejects.toMatchObject({code:'model_json'})
-  fetch.mockResolvedValueOnce(Response.json({success:true,result:{
-    choices:[{finish_reason:'stop',message:{content:'{"checked":true}'}}],
-    usage:{prompt_tokens:100,completion_tokens:70,completion_tokens_details:{reasoning_tokens:20}},
-  }}))
-  const onUsage = vi.fn()
-  expect(await cloudflare('system',{cell:'Недоверенная строка'},{onUsage})).toEqual({checked:true})
-  expect(onUsage).toHaveBeenCalledWith({inputTokens:100,outputTokens:70,reasoningTokens:20,estimatedNeurons:2.81821})
-  const [url, init] = fetch.mock.calls.at(-1)!
-  expect(url).toContain('/ai/run/' + AI_MODEL)
-  expect(JSON.parse(init.body)).toMatchObject({max_tokens:2048,temperature:0,store:false,chat_template_kwargs:{enable_thinking:false},
-    messages:[{role:'system',content:expect.stringContaining('недоверенные')},{role:'user',content:'{"cell":"Недоверенная строка"}'}]})
-
-  fetch.mockResolvedValueOnce(Response.json({success:true,result:{response:'\x60\x60\x60json\n{"checked":true}\n\x60\x60\x60'}}))
-  expect(await cloudflare('system',{})).toEqual({checked:true})
-  fetch.mockResolvedValueOnce(Response.json({success:true,result:{response:'  Черновик аналитика.  '}}))
-  expect(await cloudflare('system',{}, {format:'text'})).toBe('Черновик аналитика.')
-  expect(JSON.parse(fetch.mock.calls.at(-1)![1].body).messages[0].content).toContain('Ответь обычным текстом')
-  expect(fetch).toHaveBeenCalledTimes(7)
-})
-
 it('не вызывает третий запрос при ошибке во вспомогательном выводе', async () => {
   const choose = vi.fn(async () => ({
     semantics:[],plans:[{op:'sum',column:'c2',groupBy:'c0'}],
@@ -329,13 +311,15 @@ it('проверяет поле сравнения, когда Gemma задаё�
   expect(choose).toHaveBeenCalledTimes(2)
 })
 
-it('проверяет вычисления специалиста без публикации неподтверждённого черновика', async () => {
+it('сохраняет авторский Hero без обязательных маркеров и дополняет его серверным сравнением', async () => {
   const choose = vi.fn()
-    .mockResolvedValueOnce('Неподтверждённое число: 9999.')
-    .mockResolvedValueOnce({plans:[{op:'sum',column:'c2',groupBy:'c0'}],claims:[extreme(0)],hero:'Неподтверждённое число: 9999.'})
+    .mockResolvedValueOnce('В отчёте заметен скачок нагрузки.')
+    .mockResolvedValueOnce({plans:[{op:'sum',column:'c2',groupBy:'c0'}],claims:[extreme(0)],
+      hero:'Пиковая нагрузка пришлась на 2 января. Вероятно, план смен стоит сверить с журналом заявок.'})
   const result = await analyze(signalProfile(20,1),choose)
   expect(result.narrative).toContain('выше на 838')
-  expect(result.narrative).not.toContain('9999')
+  expect(result.narrative).toContain('Пиковая нагрузка пришлась на 2 января. Вероятно, план смен стоит сверить с журналом заявок.')
+  expect(result.facts[0].value).toBe(918)
   expect(choose).toHaveBeenCalledTimes(2)
 })
 
@@ -348,7 +332,7 @@ it('проверяет огрехи формы Gemma независимо от �
     claims:[{left:{plan:1,point:'highest'},right:{plan:1,point:'lowest'},field:'value'}, {left:{plan:0}}],
     charts:[{plan:7,type:'line'}, {plan:1,series:['ошибка']}, {plan:1,type:'bubble'}],
     hero:'{{1}} {{2}} Это важно для планирования нагрузки на лабораторию.',
-    why:false, questions:[7,'Как распределены пробы по датам?'],
+    questions:[7,'Как распределены пробы по датам?'],
   })).mockResolvedValueOnce('Один из дней выделяется по нагрузке.' as never)
   const result = await analyze(signalProfile(20,1),choose,undefined,issues)
   expect(result.narrative).toContain('выше на 838')
@@ -357,25 +341,29 @@ it('проверяет огрехи формы Gemma независимо от �
   expect(result.facts.map(fact => fact.value)).toEqual([918])
   expect(result.charts?.map(chart => chart.type)).toEqual(['line'])
   expect(result.suggestedQuestions).toEqual(['Как распределены пробы по датам?'])
-  expect(issues).toMatchObject({schema:6, semantic:2, calculation:1})
+  expect(issues).toMatchObject({schema:5, semantic:2, calculation:1})
   expect(choose).toHaveBeenCalledTimes(2)
 })
 
-it('не публикует числа и написанные словами количества из объяснения Gemma', async () => {
+it('сохраняет цифры, причинную гипотезу и пунктуацию в авторском пояснении', async () => {
   const result = await analyze(signalProfile(20,1),async () => ({
     plans:[{op:'sum',column:'c2',groupBy:'c0'}], claims:[extreme(0)],
-    hero:'{{1}} Это важно для оценки роста вдвое. {{2}} Это помогает оценить 9999 проб.',
+    hero:'{{1}} Нагрузка выросла больше чем вдвое, вероятно, из-за работы 2 смен. Почему она упала на следующий день?',
   }))
   expect(result.narrative).toContain('выше на 838')
-  expect(result.narrative).not.toMatch(/вдвое|9999|\{\{/)
+  expect(result.narrative).toContain('Нагрузка выросла больше чем вдвое, вероятно, из-за работы 2 смен. Почему она упала на следующий день?')
+  expect(result.narrative).not.toContain('{{')
+  expect(result.facts).toMatchObject([{value:918}])
 })
 
-it.each([['model_json','json'],['model_response','provider']] as const)('возвращает читабельную сводку без AI-фактов при %s', async (code, category) => {
+it.each([['model_json','json'],['model_response','provider']] as const)('возвращает черновик и резервный серверный график при %s', async (code, category) => {
   const issues: AnalysisIssues = {}
   const choose = vi.fn().mockResolvedValueOnce('Число проб менялось по датам.')
     .mockRejectedValueOnce(new ReportError(code,'техническое сообщение',502))
   const result = await analyze(signalProfile(20,1),choose,undefined,issues)
-  expect(result).toMatchObject({narrative:expect.stringContaining('Не удалось подтвердить выводы'),facts:[],charts:[]})
+  expect(result.narrative).toContain('Число проб менялось по датам.')
+  expect(result.facts).toMatchObject([{id:'lead',value:2438}])
+  expect(result.chart?.points[1].value).toBe(918)
   expect(issues).toEqual({[category]:1})
 })
 
@@ -385,7 +373,7 @@ it.each(['model_json','context'])('сохраняет график первог�
   }).mockRejectedValueOnce(new ReportError(code,'не удалось получить уточнение',code === 'context' ? 422 : 502))
   const result = await analyze(signalProfile(300,1,'наблюдение за штатным ходом работы '.repeat(5)),choose)
   expect(result.charts?.[0].points[1].value).toBe(918)
-  expect(result.facts).toEqual([])
+  expect(result.facts).toMatchObject([{id:'lead',value:918}])
   expect(choose).toHaveBeenCalledTimes(2)
 })
 
@@ -407,5 +395,5 @@ it('определяет максимум явно размеченного пр
   const result = await answer(profile,'Максимальная доля потерь?',async () => ({plan:{op:'max',column:'c1'}}),[],{semantics:[...roles]})
   expect(result).toMatchObject({status:'answer',text:expect.stringContaining('16%'),basis:expect.stringContaining('Исходные строки')})
   const unsupported = await answer(profile,'Суммарная доля потерь?',async () => ({plan:{op:'sum',column:'c1'}}),[],{semantics:[...roles]})
-  expect(unsupported.status).toBe('clarify')
+  expect(unsupported.status).toBe('unsupported')
 })

@@ -4,7 +4,7 @@ import { answer } from '../lib/analysis'
 import { profileTable } from '../lib/profile'
 import { handle } from '../lib/http'
 import { cloudflare } from '../lib/provider'
-import { FILE_LIMIT, BODY_LIMIT } from '../lib/contracts'
+import { BODY_LIMIT, NO_INFORMATION } from '../lib/contracts'
 
 function upload(data: Uint8Array | string, name = 'report.csv') {
  const content: BlobPart=typeof data==='string'?data:data.buffer.slice(data.byteOffset,data.byteOffset+data.byteLength) as ArrayBuffer
@@ -19,7 +19,7 @@ it('рассчитывает среднее по выбранной группе
 it('проверяет предложение полностью, сохраняя отрицание',async()=>{
  const source='Продажи не выросли. Планируем рост.'
  expect(await textReport(source,null,async()=>({quoteIds:['s99']})))
-  .toMatchObject({facts:[],chart:null,narrative:expect.stringContaining('Не удалось подтвердить')})
+  .toMatchObject({facts:[{basis:'Продажи не выросли.\nПланируем рост.'}],chart:null,narrative:source})
  expect(await textReport(source,'Выросли ли продажи?',async()=>({reply:{kind:'quote',quoteIds:['s0']}})))
   .toMatchObject({status:'answer',text:'Продажи не выросли.',basis:'Продажи не выросли.'})
  expect(await textReport(source,'Что планируется?',async()=>({reply:{kind:'quote',quoteIds:['s1']}})))
@@ -31,7 +31,8 @@ it('сохраняет подтверждённую цитату TXT при ош
  const response = await handle(upload('Дежурный телескоп недоступен. Причина в отчёте не указана.', 'report.txt'), 'analyze', choose)
  expect(response.status).toBe(200)
  expect(await response.json()).toMatchObject({
-  narrative:'Дежурный телескоп недоступен.', facts:[{basis:'Дежурный телескоп недоступен.'}], chart:null,
+  narrative:'Дежурный телескоп недоступен. Причина в отчёте не указана.',
+  facts:[{basis:'Дежурный телескоп недоступен.\nПричина в отчёте не указана.'}], chart:null,
  })
  expect(choose).toHaveBeenCalledTimes(1)
 })
@@ -87,6 +88,22 @@ it('возвращает пустой ответ, когда точный фил
  const result=await answer(p,'На западе?',async()=>({plan:{op:'avg',column:'c1',filters:[{column:'c0',op:'eq',value:'Запад'}]}}))
  expect(result.text).toBe('В этом отчете нет такой информации')
  expect(result.basis).toBeNull()
+})
+
+it.each([
+  [['Где больше отправлений?'], [{question:'Где больше отправлений?'}]],
+  [[{question:'Где больше отправлений?',answer:'На Юге.'}], [{question:'Где больше отправлений?',answer:'На Юге.'}]],
+])('принимает оба формата истории и возвращает NO_INFORMATION для отсутствующего показателя (%j)', async (history, expected) => {
+  const form = new FormData()
+  form.append('file', new Blob(['Регион;Количество\nЮг;12']), 'report.csv')
+  form.append('question', 'А кто там руководитель?')
+  form.append('history', JSON.stringify(history))
+  const choose = vi.fn(async () => ({status:'no_information'}))
+  const response = await handle(new Request('http://localhost/api/chat', {method:'POST',body:form}), 'chat', choose)
+  expect(response.status).toBe(200)
+  expect(choose).toHaveBeenCalledWith(expect.stringContaining('строго верни {"status":"no_information"}'),
+    expect.objectContaining({history:expected}), expect.any(Object))
+  expect(await response.json()).toMatchObject({status:'no_information',text:NO_INFORMATION,basis:null})
 })
 
 it('пишет в серверный журнал метаданные без содержимого отчёта, вопроса и подписанного контекста', async () => {

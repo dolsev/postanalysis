@@ -1,5 +1,5 @@
 import { z } from 'zod'
-import { format, NO_INFORMATION, ReportError, TEXT_LIMIT, type ChatResult, type Dashboard, type Series } from './contracts'
+import { format, NO_INFORMATION, ReportError, TEXT_LIMIT, type Chart, type ChatHistoryEntry, type ChatResult, type Dashboard } from './contracts'
 import { numberOf } from './profile'
 import { MODEL_CONTEXT_LIMIT, type Choose } from './provider'
 
@@ -27,6 +27,7 @@ export const textReferentSchema = z.object({
 export type TextContext = z.infer<typeof textContextSchema>
 export type TextReferent = z.infer<typeof textReferentSchema>
 type TextOptions = { context?: TextContext; referent?: TextReferent }
+type TextHistory = readonly (ChatHistoryEntry | string)[]
 type TextDashboard = Dashboard & { textContext: TextContext }
 type TextReply = ChatResult & { referent?: TextReferent }
 type Stored = z.infer<typeof storedObservation>
@@ -45,7 +46,13 @@ const candidate = z.object({
   inheritFrom: mentionId.optional(), subsetOf: mentionId.optional(),
 })
 const rawObservations = z.array(z.unknown()).max(MAX_OBSERVATIONS).default([])
-const extraction = z.object({ quoteIds: z.unknown().optional(), observations: z.unknown().optional() })
+const extraction = z.object({
+  quoteIds: z.unknown().optional(),
+  observations: z.unknown().optional(),
+  hero: z.object({ title: z.unknown().optional(), narrative: z.unknown().optional() }).optional().catch(undefined),
+  title: z.unknown().optional(),
+  narrative: z.unknown().optional(),
+})
 const replyChoice = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('quote'), quoteIds: quoteIds.min(1) }).strict(),
   z.object({
@@ -70,7 +77,7 @@ function readReply(raw: unknown) {
   return response.safeParse(raw)
 }
 
-const invalid = () => new ReportError('model_output', 'Не удалось подтвердить наблюдение в тексте.', 502)
+const noInformation: TextReply = { status: 'no_information', text: NO_INFORMATION, basis: null }
 const unsupported: TextReply = { status: 'unsupported', text: 'Из этих наблюдений нельзя надёжно выполнить запрошенный расчёт.', basis: null }
 const limited: TextReply = { status: 'limited', text: 'Часть отчёта выходит за пределы надёжного анализа. Для полного ответа нужны более конкретные данные.', basis: null }
 const sentenceSegmenter = new Intl.Segmenter('ru', { granularity: 'sentence' })
@@ -262,19 +269,48 @@ function observationsFrom(text: string, mentions: Mention[], context: TextContex
   })
 }
 
+const leadingPeriod = /^(?:а\s+)?((?:(?:в|во|на|за)\s+)?(?:понедельник|вторник|сред[ау]|четверг|пятниц[ау]|суббот[ау]|воскресенье|\d{4}-\d{2}-\d{2}|\d{1,2}\.\d{1,2}\.\d{4}))(?=$|[\s:—–])/iu
+const labeledMeasure = /^([\p{L}\p{N}][\p{L}\p{N} -]{0,99}):\s*([\p{L}][\p{L}\s-]*)$/u
+const explicitUnit = /^\s*((?:(?:тыс|млн|млрд|трлн)\.?\s+)?(?:[\p{L}]+|[%₽$€]))[\s.,;!?]*$/iu
+
+function literalObservations(text: string, mentions: Mention[]) {
+  const found: z.input<typeof candidate>[] = []
+  const mode = { semantics: 'unknown', modality: 'actual' } as const
+  for (const [index, mention] of mentions.entries()) {
+    const prefix = text.slice(mention.clauseStart, mention.start).trim()
+    const suffix = text.slice(mention.start + mention.raw.length, mention.clauseEnd)
+    if (prefix.length > 200 || mention.clauseEnd - mention.clauseStart > 230) continue
+    const period = leadingPeriod.exec(prefix)?.[1]
+    const label = labeledMeasure.exec(prefix)
+    const prev = mentions[index - 1]
+    if (period && /^[-—–:]$/.test(prefix.slice(prefix.indexOf(period) + period.length).trim()) && !/[^\s,.;!?]/u.test(suffix)
+        && prev?.segment.id === mention.segment.id) {
+      found.push({ id: mention.id, period, inheritFrom: prev.id, ...mode })
+      continue
+    }
+
+    const unit = explicitUnit.exec(suffix)?.[1]
+    const metric = label?.[2].trim() ?? (period ? prefix.slice(prefix.indexOf(period) + period.length).trim() : '')
+    const stated = label || (period && /^\p{L}+(?:[аеиуя]но|[аяио]то|[аиое]ло)$/iu.test(metric))
+    if (!unit || !stated || !metric || metric.length > 100) continue
+    found.push({ id: mention.id, metric, unit, period, category: period ? undefined : label?.[1], ...mode })
+  }
+  return found
+}
+
 function packSource(
-  segments: Segment[], mentions: Mention[], question: string | null, previousQuestions: string[],
+  segments: Segment[], mentions: Mention[], question: string | null, previous: TextHistory,
   cached: Observation[] | undefined, complete: boolean, referent?: TextReferent,
 ) {
   const source: Record<string, string> = {}
   const candidates: Record<string, [string, string, number]> = {}
   const observations = cached?.map(({ segment, ...item }) => ({ ...item, segmentId: segment.id }))
-  const history = previousQuestions.slice()
+  const history = previous.map(entry => typeof entry === 'string' ? { question: entry } : entry)
   const payload = {
     source,
     ...(observations ? { observations } : {}),
     ...(!complete ? { mentions: candidates } : {}),
-    ...(question ? { question, previousQuestions: history, referent } : {}),
+    ...(question ? { question, history, referent } : {}),
     truncated: false,
   }
   const bySegment = new Map<string, Mention[]>()
@@ -315,9 +351,13 @@ function packSource(
   return { payload, visible, available }
 }
 
-function selectedQuotes(ids: string[], segments: Segment[], visible: Set<string>) {
-  const lookup = new Map(segments.map(segment => [segment.id, segment.text]))
-  return [...new Set(ids)].flatMap(id => visible.has(id) && lookup.has(id) ? [{ id, text: lookup.get(id)! }] : [])
+function selectedQuotes(ids: unknown, segments: Segment[], visible: Set<string>) {
+  if (!Array.isArray(ids)) return []
+  const lookup = new Map(segments.filter(segment => visible.has(segment.id)).map(segment => [segment.id, segment]))
+  return [...new Set(ids)].flatMap(id => {
+    const segment = lookup.get(id)
+    return segment ? [segment] : []
+  }).slice(0, 2)
 }
 
 const EXTRACT_PROMPT = [
@@ -329,15 +369,15 @@ const EXTRACT_PROMPT = [
   'Например, для «в апреле отгружено 120 коробок, в мае — 150, из них 20 пришли поздно» и ID n3, n4, n5 записи n4 и n5 имеют вид {"id":"n4","inheritFrom":"n3","period":"в мае","semantics":"amount","modality":"actual"} и {"id":"n5","subsetOf":"n4","metric":"пришли поздно","semantics":"amount","modality":"actual"}.',
 ].join('\n')
 
-const TEXT_ANALYSIS_PROMPT = `Ты аналитик. Найди главное наблюдение в предоставленном тексте. Выбери до двух фрагментов source, которые показывают это наблюдение, включая оговорки. Верни JSON {"quoteIds":["s1"]}, подставив реальные ID фрагментов.
+const TEXT_ANALYSIS_PROMPT = `Ты бизнес-аналитик. Напиши короткий заголовок и связное резюме из 2–3 предложений. Объясни, что в отчёте выделяется, почему это важно для работы или что стоит проверить. Предположения обозначай явно. Сохраняй исходные числа, оговорки и контекст. Не добавляй вычисленные или отсутствующие в тексте числа. Выбери до двух подтверждающих фрагментов source. Верни JSON {"hero":{"title":"Заголовок","narrative":"Резюме"},"quoteIds":["s1"]}, подставив реальные ID фрагментов.
 Если в тексте есть сопоставимые числовые наблюдения, добавь массив observations для графика и чата. mentions связывает ID числа с фрагментом и исходным написанием. Пример записи {"id":"n0","metric":"обработано","unit":"заявок","period":"в июне","semantics":"amount","modality":"actual"}. Копируй показатель, единицу, группу (category) и период из источника. Пропускай поля, которых нет. Для пропуска слов в параллельной фразе укажи inheritFrom, для явно указанной части целого — subsetOf, со ссылкой на предыдущий ID числа. Не превращай план, прогноз или отрицание в факт. Без чисел observations не обязателен.`
 
 const REPLY_PROMPT = [
-  'Верни один JSON-объект с полем kind на верхнем уровне. Ответь по текущему отчёту и последнему вопросу. previousQuestions и referent помогают понять уточнение. observations во входе — подтверждённые наблюдения. Дополняй их только при необходимости и только новыми ID из mentions.',
+  'Верни один JSON-объект с полем kind на верхнем уровне. Ответь по текущему отчёту и последнему вопросу. history и referent помогают понять уточнение, но предыдущие вопросы и ответы не служат источником фактов. observations во входе — подтверждённые наблюдения. Дополняй их только при необходимости и только новыми ID из mentions.',
   'Верни {"kind":"quote","quoteIds":["s0"]} для прямого ответа цитатой (до двух фрагментов). Цитируй полный контекст, включая отрицания и планы. Причина допустима только при прямом утверждении.',
   'Для расчёта используй только числовые ID nN, поле segmentId и ключи sN служат только для цитат. План: {"kind":"aggregate","op":"sum|avg|min|max","anchorId":"n0","scope":"period|category|report"} для одного периода, одной категории или полного отчёта. Для нескольких категорий одного периода используй scope:period. periodIds нужны только для нескольких разных периодов: {"kind":"aggregate","op":"sum","anchorId":"n0","scope":"periods","periodIds":["n0","n1"]}, по одному ID на запрошенный период. Учитывай весь перечисленный охват.',
   'Для доли явно названной подгруппы используй {"kind":"share","partId":"n2"}, где n2 — ID количества этой подгруппы. Для сравнимой пары: {"kind":"compare","op":"difference|change","baseId":"n0","currentId":"n1"}. Не суммируй ставки, средние и остатки. Не вычисляй среднее от средних.',
-  'Если вопрос допускает разные трактовки, верни {"kind":"clarify"}. Если сведения есть, но надёжный расчёт недоступен, верни {"kind":"unsupported"}. Если основания в отчёте нет, верни {"kind":"no_information"}. Для расчёта обязательно добавь на верхнем уровне массив observations со всеми нужными операндами из mentions, которых ещё нет во входном массиве observations. План с ID из mentions без его наблюдения сервер вычислить не сможет.',
+  'Если вопрос допускает разные трактовки, верни {"kind":"clarify"}. Если сведения есть, но надёжный расчёт недоступен, верни {"kind":"unsupported"}. Если основания в отчёте нет, строго верни {"kind":"no_information"}. Не угадывай отсутствующие сведения и не подставляй выдуманные значения. Для расчёта обязательно добавь на верхнем уровне массив observations со всеми нужными операндами из mentions, которых ещё нет во входном массиве observations. План с ID из mentions без его наблюдения сервер вычислить не сможет.',
 ].join('\n')
 
 function resultWithBasis(status: TextReply['status'], text: string, items: Observation[], formula: string): TextReply {
@@ -448,81 +488,179 @@ function calculateText(plan: Calculation, items: Observation[], complete: boolea
     group, op + ' (' + values.map(format).join(', ') + ').')
 }
 
-function buildChart(items: Observation[]): Series | null {
-  const groups = new Map<string, Observation[]>()
-  for (const item of items) {
-    if (item.modality !== 'actual' || item.semantics === 'unknown' || !item.unit || item.scope !== 'detail') continue
-    const group = JSON.stringify([key(item.metric), key(item.unit), item.semantics])
-    groups.set(group, [...(groups.get(group) ?? []), item])
-  }
-  for (const group of groups.values()) {
-    if (group.length < 2 || !distinctGroups(group)) continue
-    const time = new Set(group.map(item => periodKey(item.period))).size > 1
-    return {
-      id: 'observations', title: group[0].metric, unit: group[0].unit, dimension: time ? 'Период' : 'Категория',
-      basis: 'Значения взяты из дословных фрагментов отчёта.',
-      points: group.map(item => ({ label: time ? item.period : item.category, value: item.value, basis: item.segment.text })),
-    }
-  }
-  return null
+function dayLabel(label: string) {
+  const russian = /^(\d{1,2})\.(\d{1,2})\.(\d{4})$/.exec(periodKey(label))
+  const iso = russian ? russian.slice(1).reverse().map(part => part.padStart(2, '0')).join('-') : periodKey(label)
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(iso)) return undefined
+  const date = new Date(iso + 'T00:00:00Z')
+  return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === iso ? iso : undefined
 }
 
-export function textReport(text: string, question: null, choose: Choose, previousQuestions?: string[], options?: TextOptions): Promise<TextDashboard>
-export function textReport(text: string, question: string, choose: Choose, previousQuestions?: string[], options?: TextOptions): Promise<TextReply>
-export function textReport(text: string, question: string | null, choose: Choose, previousQuestions?: string[], options?: TextOptions): Promise<TextDashboard | TextReply>
+function buildChart(items: Observation[]): Chart | null {
+  const groups = new Map<string, Observation[]>()
+  for (const item of items) {
+    if (item.modality !== 'actual' || !item.unit || item.scope === 'part') continue
+    const group = JSON.stringify([key(item.metric), key(item.unit), item.scope])
+    groups.set(group, [...(groups.get(group) ?? []), item])
+  }
+  let best: { axis: 'period' | 'category'; items: Observation[] } | undefined
+  for (const group of groups.values()) {
+    for (const axis of ['period', 'category'] as const) {
+      const other = axis === 'period' ? 'category' : 'period'
+      const slices = new Set(group.map(item => periodKey(item[other])).filter(Boolean))
+      for (const slice of slices.size ? slices : ['']) {
+        const byLabel = new Map<string, Observation[]>()
+        for (const item of group) {
+          const label = periodKey(item[axis])
+          const qualifier = periodKey(item[other])
+          if (!label || (qualifier && qualifier !== slice)) continue
+          byLabel.set(label, [...(byLabel.get(label) ?? []), item])
+        }
+        const points = [...byLabel.values()].flatMap(values => values.length === 1 ? values : [])
+        if (points.length > (best?.items.length ?? 1)) best = { axis, items: points }
+      }
+    }
+  }
+  if (!best) return null
+  const { axis, items: series } = best
+  const time = axis === 'period'
+  const dates = series.map(item => time ? dayLabel(item.period) : undefined)
+  const line = dates.every(Boolean) && new Set(dates).size === dates.length
+  const points = series.map((item, index) => ({
+    label: line ? dates[index]! : item[axis], value: item.value, basis: item.segment.text,
+  }))
+  return {
+    id: 'observations', title: series[0].metric, unit: series[0].unit,
+    dimension: time ? 'Период' : 'Категория', type: line ? 'line' : 'bar',
+    basis: 'Значения взяты из дословных фрагментов отчёта.',
+    points: line ? points.sort((left, right) => left.label.localeCompare(right.label)) : points,
+  }
+}
+
+function chartSummary(chart: Chart) {
+  const [lowest, ...ordered] = [...chart.points].sort((left, right) => left.value - right.value)
+  const highest = ordered.at(-1)!
+  const unit = chart.unit === '%' ? '%' : chart.unit ? ' ' + chart.unit : ''
+  const describe = (point: Chart['points'][number]) => format(point.value) + unit + ' (' + point.label + ')'
+  return lowest.value === highest.value
+    ? 'По показателю «' + chart.title + '» все значения одинаковы — ' + format(lowest.value) + unit
+      + '. Число наблюдений — ' + format(chart.points.length) + '.'
+    : 'Максимум по показателю «' + chart.title + '» — ' + describe(highest)
+      + '. Минимум — ' + describe(lowest) + '.'
+}
+
+function quoteReply(cited: Segment[]): TextReply {
+  const text = cited.map(quote => quote.text).join(' ')
+  return { status: 'answer', text, basis: text, referent: { segmentIds: cited.map(quote => quote.id), observationIds: [] } }
+}
+
+const queryWords = (text: string) => key(text).match(/[\p{L}\d]+/gu) ?? []
+const absenceMention = /(?:^|\s)(?:не (?:указан[аоы]?|назван[аоы]?|сообщается)|неизвестно)(?=$|[\s.!?])/iu
+const emptyValue = /^(?:нет|[—–-])(?=$|[\s.!?])/iu
+const quoteDraft = z.object({
+  kind: z.unknown().optional(), status: z.unknown().optional(), quoteIds: z.unknown().optional(),
+})
+const draftEnvelope = z.object({ reply: quoteDraft })
+
+function textFallback(question: string, raw: unknown, segments: Segment[], input: ReturnType<typeof packSource>): TextReply {
+  const absent = input.payload.truncated ? limited : noInformation
+  const envelope = draftEnvelope.safeParse(raw)
+  const draft = envelope.success ? envelope.data.reply : quoteDraft.safeParse(raw).data ?? {}
+  if (draft.kind === 'no_information' || draft.status === 'no_information') return absent
+  if (draft.kind && draft.kind !== 'quote') return absent
+
+  const terms = queryWords(question).filter(word =>
+    (word.length >= 4 || /^\d/.test(word)) && !/^(?:куда|откуда|когда|сколько|како[йяеию]|каков[аы]?|какие|была|были|этот|этом)$/.test(word))
+  const matches = (text: string) => {
+    const words = queryWords(text)
+    return terms.length > 0 && terms.every(term => {
+      const stem = term.slice(0, term.length > 5 && !/^\d/.test(term) ? -2 : term.length)
+      return words.some(word => word === term || (stem !== term && word.startsWith(stem)))
+    })
+  }
+  const relevant = selectedQuotes(draft.quoteIds, segments, input.visible)
+    .filter(quote => matches(quote.text) && !absenceMention.test(quote.text))
+  if (relevant.length) return quoteReply(relevant)
+
+  // Recover a direct field-value answer even when the response contained no usable IDs.
+  const fields = segments.filter(segment => {
+    const [label, value] = segment.text.split(/:\s+|\s+[—–=]\s+/, 2)
+    return value && matches(label) && !absenceMention.test(value) && !emptyValue.test(value)
+  })
+  return fields.length === 1 ? quoteReply(fields) : absent
+}
+
+async function chooseText(choose: Choose, prompt: string, payload: unknown) {
+  try { return await choose(prompt, payload) }
+  catch (error) {
+    if (!(error instanceof ReportError) || !['model_response', 'model_json'].includes(error.code)) throw error
+  }
+}
+
+const heroText = (value: unknown) => typeof value === 'string' ? value.trim() : ''
+
+function addContext(evidence: Segment[], segments: Segment[]) {
+  if (evidence.length !== 1 || segments.length < 2) return evidence
+  const index = segments.indexOf(evidence[0])
+  return index < segments.length - 1 ? [evidence[0], segments[index + 1]] : [segments[index - 1], evidence[0]]
+}
+
+export function textReport(text: string, question: null, choose: Choose, history?: TextHistory, options?: TextOptions): Promise<TextDashboard>
+export function textReport(text: string, question: string, choose: Choose, history?: TextHistory, options?: TextOptions): Promise<TextReply>
+export function textReport(text: string, question: string | null, choose: Choose, history?: TextHistory, options?: TextOptions): Promise<TextDashboard | TextReply>
 export async function textReport(
-  text: string, question: string | null, choose: Choose, previousQuestions: string[] = [], options: TextOptions = {},
+  text: string, question: string | null, choose: Choose, history: TextHistory = [], options: TextOptions = {},
 ): Promise<TextDashboard | TextReply> {
   if (!text.trim() || text.length > TEXT_LIMIT || text.includes('\0')) throw new ReportError('text', 'Введите от 1 до 12 000 символов.')
   const segments = sourceSegments(text)
   const mentions = numberMentions(segments)
   const context = question ? options.context : undefined
   const cached = context ? observationsFrom(text, mentions, context) : undefined
-  const input = packSource(segments, mentions, question, previousQuestions, cached, context?.complete ?? false, options.referent)
+  const input = packSource(segments, mentions, question, history, cached, context?.complete ?? false, options.referent)
   if (question) {
-    const raw = await choose((input.available.size || !cached ? EXTRACT_PROMPT + '\n' : '') + REPLY_PROMPT, input.payload)
+    const raw = await chooseText(choose, (input.available.size || !cached ? EXTRACT_PROMPT + '\n' : '') + REPLY_PROMPT, input.payload)
     const parsed = readReply(raw)
-    if (!parsed.success) throw invalid()
+    if (!parsed.success) return textFallback(question, raw, segments, input)
     const choice = parsed.data.reply
     if (choice.kind === 'quote') {
       const cited = selectedQuotes(choice.quoteIds, segments, input.visible)
-      if (!cited.length) throw invalid()
-      const narrative = cited.map(quote => quote.text).join(' ')
-      return { status: 'answer', text: narrative, basis: narrative, referent: { segmentIds: cited.map(quote => quote.id), observationIds: [] } }
+      return cited.length ? quoteReply(cited) : textFallback(question, raw, segments, input)
     }
     if (choice.kind === 'clarify') return { status: 'clarify', text: 'Уточните показатель, категорию или период.', basis: null }
     if (choice.kind === 'unsupported') return unsupported
-    if (choice.kind === 'no_information') return input.payload.truncated ? limited : { status: 'no_information', text: NO_INFORMATION, basis: null }
+    if (choice.kind === 'no_information') return input.payload.truncated ? limited : noInformation
     const resolved = context?.complete ? context : verifiedContext(text, parsed.data.observations, mentions, input.available, !input.payload.truncated, context)
     const items = observationsFrom(text, mentions, resolved)
     const ids = choice.kind === 'aggregate' ? [choice.anchorId, ...(choice.periodIds ?? [])]
       : choice.kind === 'share' ? [choice.partId] : [choice.baseId, choice.currentId]
-    if (ids.some(id => !input.available.has(id) && !cached?.some(item => item.id === id))) throw invalid()
+    if (ids.some(id => !input.available.has(id) && !cached?.some(item => item.id === id))) return textFallback(question, raw, segments, input)
     return calculateText(choice, items, resolved.complete, question)
   }
-  let raw: unknown
-  try { raw = await choose(TEXT_ANALYSIS_PROMPT, input.payload) }
-  catch (error) {
-    if (!(error instanceof ReportError) || !['model_response','model_json'].includes(error.code)) throw error
-  }
-  const parsed = extraction.safeParse(raw)
+  const parsed = extraction.safeParse(await chooseText(choose, TEXT_ANALYSIS_PROMPT, input.payload))
   const value = parsed.success ? parsed.data : {}
   const observations = Array.isArray(value.observations) ? value.observations.slice(0, MAX_OBSERVATIONS) : []
-  const ids = Array.isArray(value.quoteIds) ? value.quoteIds.slice(0, MAX_OBSERVATIONS).flatMap(id => {
-    const checked = segmentId.safeParse(id)
-    return checked.success ? [checked.data] : []
-  }) : []
   const textContext = verifiedContext(text, observations, mentions, input.available, !input.payload.truncated && parsed.success)
   const items = observationsFrom(text, mentions, textContext)
-  const cited = selectedQuotes(ids, segments, input.visible).slice(0, 2)
-  const narrative = cited.map(quote => quote.text).join(' ') || items[0]?.segment.text
-  if (!narrative) {
-    return {title:'Сводка текста',narrative:'Не удалось подтвердить вывод по этому тексту. Можно задать конкретный вопрос по отчёту.',
-      facts:[],chart:null,rows:0,textContext}
+  let chart = buildChart(items)
+  if (!chart) {
+    const inferred = verifiedContext(text, literalObservations(text, mentions), mentions, new Set(mentions.map(item => item.id)), true, textContext)
+    chart = buildChart(observationsFrom(text, mentions, inferred))
   }
-  const chart = buildChart(items)
+  const cited = selectedQuotes(value.quoteIds, segments, input.visible)
+  const evidence = cited.length ? cited : [...new Set(items.map(item => item.segment))].slice(0, 2)
+  const title = heroText(value.hero?.title) || heroText(value.title) || 'Главное из отчёта'
+  const authored = heroText(value.hero?.narrative) || heroText(value.narrative)
+  const written = sourceSegments(authored).slice(0, 3).map(segment => segment.text).join(' ')
+  const source = evidence.length ? evidence : segments.slice(0, 2)
+  const extended = written ? source : addContext(source, segments)
+  const fallbackChart = !written && cited.length < 2 ? chart : null
+  const narrative = written || (fallbackChart ? chartSummary(fallbackChart) : extended.map(segment => segment.text).join(' '))
+  const basis = [...new Set([
+    ...source.map(segment => segment.text),
+    ...(fallbackChart ? fallbackChart.points.flatMap(point => point.basis ? [point.basis] : []) : extended.map(segment => segment.text)),
+  ])].join('\n')
   const warnings = []
-  if (!textContext.complete) warnings.push('Часть числовых упоминаний не удалось однозначно связать с показателями. Для ответа доступны дословные фрагменты.')
+  if (mentions.length && !textContext.complete) warnings.push('Часть числовых упоминаний не удалось однозначно связать с показателями. Для ответа доступны дословные фрагменты.')
   if (!chart) warnings.push('Для графика недостаточно сопоставимых фактических наблюдений.')
-  return { title: 'Главное из отчёта', narrative, facts: [{ basis: narrative }], chart, rows: 0, textContext, warnings }
+  return { title, narrative, facts: [{ basis }], chart, charts: chart ? [chart] : [], rows: 0, textContext, warnings }
 }

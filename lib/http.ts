@@ -1,11 +1,17 @@
 import { analyze, answer, tableContextSchema, tableReferentSchema, type AnalysisIssues } from './analysis'
-import { BODY_LIMIT, FILE_LIMIT, HISTORY_LIMIT, QUESTION_LIMIT, TEXT_LIMIT, ReportError } from './contracts'
+import { BODY_LIMIT, FILE_LIMIT, HISTORY_LIMIT, QUESTION_LIMIT, TEXT_LIMIT, ReportError, type ChatHistoryEntry } from './contracts'
 import { z } from 'zod'
 import { workbook } from './workbook'
 import { textReport, textContextSchema, textReferentSchema } from './text'
 import { profileCSV, profileTable } from './profile'
 import { cloudflare, type Choose, type ModelUsage } from './provider'
 import { readContext, reportBinding, signContext } from './report-context'
+
+const historyQuestion = z.string().trim().min(1).max(QUESTION_LIMIT)
+const chatHistory = z.array(z.union([
+  historyQuestion.transform(question => ({ question })),
+  z.object({ question: historyQuestion, answer: z.string().max(TEXT_LIMIT).optional() }).strict(),
+])).max(HISTORY_LIMIT)
 
 async function readForm(req: Request) {
   const type = req.headers.get('content-type') ?? ''
@@ -47,7 +53,7 @@ export async function handle(req: Request, action: 'analyze' | 'chat', choose: C
       tableMode = data.mode
     modelCalls++
     try {
-      return await choose(instructions, data, { ...options, signal: req.signal, onUsage: usage => {
+      return await choose(instructions, data, { ...options, signal: req.signal, onRetry: () => { modelCalls++ }, onUsage: usage => {
         tokenUsage ??= { inputTokens: 0, outputTokens: 0, estimatedNeurons: 0 }
         tokenUsage.inputTokens += usage.inputTokens
         tokenUsage.outputTokens += usage.outputTokens
@@ -70,10 +76,10 @@ export async function handle(req: Request, action: 'analyze' | 'chat', choose: C
     const userContext = form.get('context')
     if (userContext !== null && (typeof userContext !== 'string' || userContext.length > QUESTION_LIMIT))
       throw new ReportError('context', 'Введите описание отчёта длиной до 500 символов.')
-    let history: string[] = []
+    let history: ChatHistoryEntry[] = []
     if (form.has('history')) {
       try {
-        history = z.array(z.string().min(1).max(QUESTION_LIMIT)).max(HISTORY_LIMIT).parse(JSON.parse(String(form.get('history'))))
+        history = chatHistory.parse(JSON.parse(String(form.get('history'))))
       } catch { throw new ReportError('history', 'История вопросов превышает допустимый размер или повреждена.') }
     }
     const before = performance.now()
