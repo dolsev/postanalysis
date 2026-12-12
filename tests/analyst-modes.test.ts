@@ -322,10 +322,10 @@ it.each([['model_json','json'],['model_response','provider']] as const)('воз�
   expect(issues).toEqual({[category]:1})
 })
 
-it('сохраняет график первого прохода при повреждённом JSON второго', async () => {
+it.each(['model_json','context'])('сохраняет график первого прохода при ошибке второго %s', async code => {
   const choose = vi.fn().mockResolvedValueOnce({
     plans:[{op:'sum',column:'c2',groupBy:'c0'}], claims:[{left:{plan:0,group:'несуществующая группа'}}], charts:[{plan:0}],
-  }).mockRejectedValueOnce(new ReportError('model_json','невалидный ответ',502))
+  }).mockRejectedValueOnce(new ReportError(code,'не удалось получить уточнение',code === 'context' ? 422 : 502))
   const result = await analyze(signalProfile(20,1),choose)
   expect(result.charts?.[0].points[1].value).toBe(918)
   expect(result.facts).toEqual([])

@@ -199,7 +199,7 @@ export default function Page() {
           <div className="source-actions">{sheetSelector}<button className="secondary" onClick={reset}>Заменить отчёт</button></div>
         </div>
         <section className="hero">
-          <div className="hero-copy"><p className="eyebrow">Главный вывод</p><h1 ref={heading} tabIndex={-1}>{report.title}</h1><p className="hero-narrative">{report.narrative}</p>
+          <div className="hero-copy"><p className="eyebrow">{report.facts.length ? 'Главный вывод' : 'Ограниченный анализ'}</p><h1 ref={heading} tabIndex={-1}>{report.title}</h1><p className="hero-narrative">{report.narrative}</p>
             {report.facts[0]?.basis && <details className="hero-evidence"><summary>Основание вывода</summary>{report.facts[0].basis}</details>}
           </div>
           {report.facts.length > 1 && <div className="supporting-facts">

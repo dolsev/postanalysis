@@ -188,7 +188,7 @@ async function readModel(choose: Choose, instructions: string, input: unknown, i
   } catch (error) {
     if (error instanceof ReportError) {
       if (error.code === 'model_json' || error.code === 'model_response'
-        || (optional && (error.code === 'unavailable' || error.code === 'quota'))) {
+        || (optional && (error.code === 'unavailable' || error.code === 'quota' || error.code === 'context'))) {
         issue(error.code === 'model_json' ? 'json' : 'provider')
         return
       }
