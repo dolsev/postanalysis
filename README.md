@@ -57,17 +57,9 @@ CSV / выбранный лист XLSX / TXT → разбор и профиль 
 
 ### Лимиты AI API
 
-Пока действует только правило Vercel Hobby, оба маршрута делят лимит **2 запроса на IP за фиксированное окно 70 секунд** с ответом 429. Счётчики Vercel региональные. Открыть **Firewall → Configure → Rate limit analyze & chat** можно на [странице Firewall проекта](https://vercel.com/vladislavs-projects-0388c905/postanalysis_main/firewall). После правки выберите **Review Changes → Publish**. [Ограничения Vercel WAF](https://vercel.com/docs/vercel-firewall/vercel-waf/rate-limiting)
+Оба маршрута делят лимит **5 запросов на IP за фиксированное окно 70 секунд** с ответом 429. Счётчики Vercel региональные. Чтобы изменить порог, откройте **Rate limit analyze & chat** в правилах Firewall и опубликуйте правку. Hobby допускает одно правило Rate Limiting на проект. [Правила Firewall проекта](https://vercel.com/vladislavs-projects-0388c905/postanalysis_main/firewall/rules) · [Ограничения Vercel WAF](https://vercel.com/docs/vercel-firewall/vercel-waf/rate-limiting)
 
-Для точных скользящих окон активируйте распределённый серверный счётчик. До создания D1 проверьте, что аккаунт Cloudflare использует Workers Free. [Cloudflare D1](https://dash.cloudflare.com/?to=/:account/workers-and-pages/d1) · [Тарифы D1](https://developers.cloudflare.com/d1/platform/pricing/)
-
-1. Создайте выделенную D1, примените [схему счётчика](ops/ai-rate-limit.sql) и создайте отдельный [Cloudflare API Token](https://dash.cloudflare.com/profile/api-tokens) с разрешением **Account → D1 → Edit** только для нужного аккаунта.
-2. В [Environment Variables](https://vercel.com/vladislavs-projects-0388c905/postanalysis_main/settings/environment-variables) добавьте `AI_RATE_LIMIT_D1_DATABASE_ID` и чувствительную `AI_RATE_LIMIT_D1_API_TOKEN` для Production. Для ключей счётчика используются уже настроенные `CLOUDFLARE_ACCOUNT_ID` и `REPORT_CONTEXT_SECRET`. При необходимости добавьте те же настройки в Preview с отдельной базой и ключом подписи.
-3. В серверной переменной `AI_TRUSTED_IPS` перечислите через запятую точные публичные IPv4 или IPv6, видимые Vercel. Чтобы удалить адрес, уберите его из строки или удалите переменную целиком. Дробные диапазоны не поддерживаются. Для облачного Codex используйте такой доступ только при подтверждённом постоянном исходящем адресе.
-4. Выполните новый деплой и проверьте, что счётчик D1 принимает записи и оба маршрута возвращают 429 сверх лимита. Для проверки используйте пустые POST: прошедшие счётчик запросы вернут 415 до вызова AI. Изменения окружения применяются к новым деплоям.
-5. После проверки защиты на всех доступных AI-деплоях можно выставить для того же правила WAF 100 запросов за 600 секунд, сохранив фильтры маршрутов, ключ IP и действие 429. Тогда серверные лимиты будут определять обычный и доверенный доступ. Пороги приложения заданы в [rate-limit.ts](lib/rate-limit.ts), их изменение требует деплоя.
-
-При активном серверном счётчике обычный IP получает 5 запросов за 60 секунд и 20 за 600 секунд, доверенный IP — 30 и 100 соответственно. Оба окна проверяются одновременно. При сбое D1 API возвращает 503 до вызова модели. Если обе переменные D1 отсутствуют, действует правило WAF.
+Для проверки используйте пустые POST. Прошедшие Firewall запросы вернут 415 до вызова AI.
 
 ## Стек
 
